@@ -30,10 +30,12 @@ jobs:
             --header 'Cache-Control: no-cache' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest")
           case "$status" in
             200)
-              published=$(jq -er '.tag_name | strings | select(length > 0)' "$marker")
-              if [[ "$published" == "$release" ]] &&
-                 jq -e --arg marker "<!-- tachi-docker JAR: $sha256 -->" \
-                   '(.body // "" | split("\n") | map(rtrimstr("\r")) | index($marker)) != null' "$marker" >/dev/null; then
+              if jq -e --arg release "$release" --arg jar "<!-- tachi-docker JAR: $sha256 -->" '
+                (.body // "" | split("\n") | map(rtrimstr("\r"))) as $lines |
+                ($lines | map(select(startswith("<!-- tachi-docker upstream: ")))) as $upstream |
+                (if $upstream == [] then (.tag_name | sub("-rc\\.[1-9][0-9]*$"; "")) == $release
+                 else $upstream == ["<!-- tachi-docker upstream: \($release) -->"] end) and
+                ($lines | index($jar) != null)' "$marker" >/dev/null; then
                 exit 0
               fi ;;
             404) ;; # No published marker yet.
