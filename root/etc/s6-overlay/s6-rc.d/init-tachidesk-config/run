@@ -4,17 +4,8 @@
 # # create symlinks for server.conf
 # ln -s /defaults/server.conf /config/server.conf
 
-# Pre-stage some files & directories for permissions purposes
-mkdir -p /app/
-mkdir -p /build
-
 # permissions
 lsiown -R abc:abc \
     /config \
     /home \
-    /app/suwayomi-server \
-    /build
-
-if [ -f "/build/Suwayomi-Server.jar" ]; then
-    mv -f /build/Suwayomi-Server.jar /app/suwayomi-server/Suwayomi-Server.jar
-fi
+    /app/suwayomi-server

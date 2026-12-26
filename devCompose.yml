@@ -3,8 +3,8 @@ services:
     container_name: dev-tachidesk
     build:
       context: .
-      # dockerfile: Dockerfile
-      dockerfile: devDockerfile
+      args:
+        SUWAYOMI_RELEASE: ${SUWAYOMI_RELEASE:-latest}
     ports:
       - 3001:4567
     environment:
@@ -12,5 +12,3 @@ services:
       PGID: 1000
     security_opt:
       - apparmor:unconfined
-    # volumes:
-    # - ./server/build:/build

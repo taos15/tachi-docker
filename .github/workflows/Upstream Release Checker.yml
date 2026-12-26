@@ -2,42 +2,73 @@ name: Upstream Release Checker
 
 on:
   schedule:
-    - cron: '0 0,12 * * *'  # Runs every 12 hour(0 0,12 * * *), adjust as needed
+    - cron: '0 0,12 * * *'
 
   workflow_dispatch:
-
-env:
-    OWNER_REPO: taos15/tachi-docker
-    UPSTREAM_REPO: Suwayomi/Suwayomi-Server-preview
-  
 
 jobs:
   check-and-trigger:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required to send repository_dispatch.
     steps:
-      - name: Check for new release in upstream repository
-        id: get_latest_upstream
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Resolve latest upstream release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          LATEST_UPSTREAM=$(curl -sH "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ env.UPSTREAM_REPO }}/releases/latest" \
-            | jq -r '.tag_name')
-          echo "Latest upstream release version: $LATEST_UPSTREAM"
-          echo "latest_upstream=$LATEST_UPSTREAM" >> $GITHUB_ENV
+          release=$(sh scripts/suwayomi-release.sh resolve)
+          printf 'suwayomi_release=%s\n' "$release" >> "$GITHUB_OUTPUT"
 
-      - name: Check for last release in local repository
-        id: get_latest_local_release
+      - name: Dispatch build for an unpublished upstream release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
         run: |
-          LATEST_LOCAL=$(curl -sH "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-           "https://api.github.com/repos/${{ env.OWNER_REPO }}/releases/latest" \
-           | jq -r '.tag_name')
-          echo "Latest local release version: $LATEST_LOCAL"
-          echo "latest_local=$LATEST_LOCAL" >> $GITHUB_ENV
+          repo_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          response=$(mktemp)
+          trap 'rm -f -- "$response"' EXIT
 
-      - name: Trigger MultiArch Master CI Workflow
-        if: env.latest_upstream != env.latest_local
-        run: |
-          curl -X POST \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github.v3+json" \
-            -d '{"event_type": "Upstream-release", "client_payload": {"suwayomi_release": "${{ env.latest_upstream }}"} }' \
-            "https://api.github.com/repos/${{ env.OWNER_REPO }}/dispatches"
+          api() {
+            curl --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --output "$response" --write-out '%{http_code}' "$@"
+          }
+
+          status=$(api --retry 2 "$repo_url/releases/latest")
+          case "$status" in
+            200)
+              latest_local=$(jq -er '.tag_name | strings | select(length > 0)' "$response")
+              if [[ "$latest_local" == "$SUWAYOMI_RELEASE" ]]; then
+                printf 'Upstream release %s is already the latest local release.\n' "$SUWAYOMI_RELEASE"
+                exit 0
+              fi
+              ;;
+            404) printf 'No latest local release yet.\n' ;;
+            *) printf 'Latest local release lookup failed (HTTP %s).\n' "$status" >&2; exit 1 ;;
+          esac
+
+          # A different release can be marked latest locally even if this tag was already published.
+          encoded_tag=$(jq -nr --arg tag "$SUWAYOMI_RELEASE" '$tag | @uri')
+          status=$(api --retry 2 "$repo_url/releases/tags/$encoded_tag")
+          case "$status" in
+            200) printf 'Upstream release %s was already published locally.\n' "$SUWAYOMI_RELEASE"; exit 0 ;;
+            404) ;;
+            *) printf 'Local release tag lookup failed (HTTP %s).\n' "$status" >&2; exit 1 ;;
+          esac
+
+          payload=$(jq -n --arg tag "$SUWAYOMI_RELEASE" \
+            '{event_type: "Upstream-release", client_payload: {suwayomi_release: $tag}}')
+          status=$(api --header 'Content-Type: application/json' --data-binary "$payload" "$repo_url/dispatches")
+          if [[ "$status" != 204 ]]; then
+            printf 'Build dispatch failed (HTTP %s).\n' "$status" >&2
+            exit 1
+          fi
+          printf 'Dispatched a build for upstream release %s.\n' "$SUWAYOMI_RELEASE"
