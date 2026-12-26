@@ -9,23 +9,22 @@ runtime_dir=/run/tachidesk
 selection=$runtime_dir/data-root
 remembered_file=$volume/.tachidesk-data-root
 core_files=(server.conf database.mv.db database.h2.db database.trace.db database.lock.db)
-state_dirs=(android-compat extensions settings webUI downloads local backups cache logs bin manga-local manga-thumbnails anime-thumbnails)
+app_dirs=(android-compat extensions settings webUI)
+library_dirs=(downloads local backups manga-local)
+state_dirs=("${app_dirs[@]}" "${library_dirs[@]}" cache logs bin manga-thumbnails anime-thumbnails)
 
 fail() {
     printf 'init-tachidesk-config: %s\n' "$*" >&2
     exit 1
 }
 
-# Never let a failed retry leave a usable selection behind.
-if [[ ! -d $runtime_dir ]]; then
-    mkdir -m 0755 -- "$runtime_dir" || fail "Cannot create $runtime_dir."
-fi
+# Clear readiness before any check that can fail.
+[[ -d $runtime_dir ]] || mkdir -m 0755 -- "$runtime_dir" || fail "Cannot create $runtime_dir."
 [[ ! -L $runtime_dir && $(stat -c '%u:%g:%a' -- "$runtime_dir") == 0:0:755 ]] ||
     fail "$runtime_dir must be a root-owned directory with mode 0755."
 rm -f -- "$selection" || fail "Cannot clear $selection."
 
-# JVM option variables are not shell scripts. Recognize direct property options
-# (including quoted tokens) without evaluating them or exposing their values.
+# Check quoted JVM options without evaluating them or logging their values.
 root_property="(^|[[:space:]])-D(suwayomi\.tachidesk\.config\.server\.rootDir|user\.home)(=|[[:space:]]|$)"
 for var in JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS; do
     opts=${!var-}
@@ -39,12 +38,14 @@ inside_volume() {
     [[ $1 == "$volume" || $1 == "$volume/"* ]]
 }
 
+exists() {
+    [[ -e $1 || -L $1 ]]
+}
+
 resolve_root() {
     local path
-    path=$(realpath -m -- "$1" && printf '\001') || fail "Cannot resolve data directory: $1."
-    # Preserve embedded/trailing newlines for validation, except realpath's
-    # record terminator (command substitution alone strips all trailing LFs).
-    path=${path%$'\n\001'}
+    # Keep trailing newlines so that the path check can reject them.
+    IFS= read -r -d '' path < <(realpath -mz -- "$1") || fail "Cannot resolve data directory: $1."
     if ! inside_volume "$path" || [[ $path == *[$'\r\n']* ]]; then
         fail "Data directory $1 does not safely resolve under /config. Back up and move or mount the old data at a supported path under /config before starting."
     fi
@@ -54,7 +55,6 @@ resolve_root() {
 [[ -d $volume && ! -L $volume ]] || fail 'Mount the persistent volume at /config (not a symlink).'
 default_root=$(resolve_root "$default_root") || exit 1
 [[ $default_root != "$volume" ]] || fail 'The normal Tachidesk data directory aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
-preferred=$default_root
 xdg_root=
 if [[ -n ${XDG_DATA_HOME:-} ]]; then
     if ! inside_volume "$XDG_DATA_HOME" || [[ /$XDG_DATA_HOME/ == */../* || $XDG_DATA_HOME == *[$'\r\n']* ]]; then
@@ -63,12 +63,7 @@ if [[ -n ${XDG_DATA_HOME:-} ]]; then
     xdg_home=$(resolve_root "$XDG_DATA_HOME") || exit 1
     xdg_root=$(resolve_root "$xdg_home/Tachidesk") || exit 1
     [[ $xdg_root != "$volume" ]] || fail 'XDG_DATA_HOME/Tachidesk aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
-    preferred=$xdg_root
 fi
-
-exists() {
-    [[ -e $1 || -L $1 ]]
-}
 
 remembered_error() {
     fail "$1 Back up the volume and restore the intended custom XDG_DATA_HOME/Tachidesk path. Remove $remembered_file only after deliberately migrating or retiring that data root."
@@ -76,17 +71,14 @@ remembered_error() {
 
 remembered=
 if exists "$remembered_file"; then
-    [[ ! -L $remembered_file && -f $remembered_file ]] ||
-        remembered_error "$remembered_file is not a valid selection file."
-    marker_size=$(stat -c %s -- "$remembered_file") || remembered_error "Cannot inspect $remembered_file."
-    if (( marker_size > 4096 )); then
+    if [[ -L $remembered_file || ! -f $remembered_file ]] ||
+        ! marker_size=$(stat -c %s -- "$remembered_file") || (( marker_size > 4096 )); then
         remembered_error "$remembered_file is not a valid selection file."
     fi
     # A successful NUL-delimited read means the marker contains a NUL.
-    if IFS= read -r -d '' remembered < "$remembered_file"; then
+    if IFS= read -r -d '' remembered < "$remembered_file" || [[ $remembered != *$'\n' ]]; then
         remembered_error "$remembered_file is not a valid selection file."
     fi
-    [[ $remembered == *$'\n' ]] || remembered_error "$remembered_file is not a valid selection file."
     remembered=${remembered%$'\n'}
     if [[ $remembered != "$volume/"* || $remembered == "$default_root" || $remembered == *[$'\r\n']* || ! -d $remembered ]]; then
         remembered_error 'The recorded custom data directory is invalid or no longer exists.'
@@ -95,8 +87,8 @@ if exists "$remembered_file"; then
     if [[ -n $xdg_root && $xdg_root != "$remembered" ]]; then
         remembered_error 'XDG_DATA_HOME would change the recorded custom data directory.'
     fi
-    preferred=$remembered
 fi
+preferred=${remembered:-${xdg_root:-$default_root}}
 
 nonempty_dir() {
     local entry
@@ -105,50 +97,28 @@ nonempty_dir() {
 }
 
 populated() {
-    local root=$1 marker
-    for marker in database.mv.db database.h2.db; do
-        if exists "$root/$marker"; then
-            return 0
-        fi
-    done
-
-    if exists "$root/server.conf"; then
-        # A root-specific config is evidence except at /config, where the old
-        # image suggested a separate example server.conf. Corroborate it with
-        # an app-specific adjacent directory, not a standalone library mount.
-        if [[ $root != "$volume" ]]; then
-            return 0
-        fi
-        for marker in android-compat extensions settings webUI; do
-            if [[ -d $root/$marker ]]; then
-                return 0
-            fi
-        done
+    local root=$1 name path has_config=false
+    local dirs=("${app_dirs[@]}")
+    if exists "$root/database.mv.db" || exists "$root/database.h2.db"; then
+        return 0
     fi
 
-    # Distinctive state directories also count if the config was removed.
-    for marker in android-compat extensions settings webUI; do
-        if [[ -L $root/$marker ]]; then
-            # A distinctive alias needs validating if this root is selected.
-            return 0
-        fi
-        if [[ -d $root/$marker ]] && nonempty_dir "$root/$marker"; then
-            return 0
-        fi
-    done
+    # A flat server.conf may be a sample. A library mount alone is not evidence either.
+    exists "$root/server.conf" && has_config=true
     if [[ $root != "$volume" ]]; then
-        for marker in downloads local backups manga-local; do
-            if [[ -L $root/$marker ]] || { [[ -d $root/$marker ]] && nonempty_dir "$root/$marker"; }; then
-                return 0
-            fi
-        done
-        # At a deliberately selected or recorded custom root, even loose
-        # content belongs to this location, not an ambient /config library.
-        if [[ $root != "$default_root" && -d $root ]] && nonempty_dir "$root"; then
+        [[ $has_config == true ]] && return 0
+        dirs+=("${library_dirs[@]}")
+    fi
+    for name in "${dirs[@]}"; do
+        path=$root/$name
+        [[ -L $path ]] && return 0
+        if [[ -d $path ]] && { [[ $has_config == true ]] || nonempty_dir "$path"; }; then
             return 0
         fi
-    fi
-    return 1
+    done
+
+    # Other files count only at a deliberately selected custom root.
+    [[ $root != "$volume" && $root != "$default_root" && -d $root ]] && nonempty_dir "$root"
 }
 
 candidates=("$volume" "$default_root")
@@ -167,12 +137,10 @@ for root in "${candidates[@]}"; do
         selected=$root
     fi
 done
-if [[ -n $remembered && $selected != "$remembered" ]]; then
-    if [[ -n $selected ]]; then
+if [[ -n $remembered ]]; then
+    [[ -z $selected || $selected == "$remembered" ]] ||
         remembered_error "The recorded custom data directory has no recognized state, but $selected does."
-    fi
-    # An interrupted first startup may leave the remembered directory empty.
-    # It was verified to exist above, so reuse it instead of creating a new root.
+    # Reuse an empty recorded directory after an interrupted first startup.
     selected=$remembered
 fi
 if exists "$volume/server.conf" && [[ $selected != "$volume" ]]; then
@@ -190,30 +158,32 @@ permission_error() {
     fail "abc ($(id -u abc):$(id -g abc)) cannot $1 $2. Check PUID/PGID and fix permissions for this path and any inaccessible ancestors on the host. No recursive ownership changes were made."
 }
 
-# LinuxServer initializes abc and /config. Create missing app paths as abc;
-# check actual access rather than rewriting ownership of existing volumes.
+check_alias() {
+    local path=$1 target
+    [[ -L $path ]] || return 0
+    target=$(resolve_root "$path") || exit 1
+    [[ $target != "$volume" && $target != "$selected" ]] || fail "$path aliases a data root. Remove the alias or move its content into a dedicated path under /config."
+    [[ -e $path ]] || fail "$path is a dangling symlink. Restore its target or remove the alias before starting."
+}
+
+# LinuxServer initializes abc and /config. Check access without changing ownership.
 s6-setuidgid abc mkdir -p -- "$selected" || permission_error 'create or access' "$selected"
 if ! s6-setuidgid abc test -r "$selected" ||
     ! s6-setuidgid abc test -w "$selected" ||
     ! s6-setuidgid abc test -x "$selected"; then
     permission_error 'read, write or traverse' "$selected"
 fi
-for name in "${core_files[@]}" "${state_dirs[@]}"; do
-    path=$selected/$name
-    if [[ -L $path ]]; then
-        target=$(resolve_root "$path") || exit 1
-        [[ $target != "$volume" && $target != "$selected" ]] || fail "$path aliases a data root. Remove the alias or move its content into a dedicated path under /config."
-        [[ -e $path ]] || fail "$path is a dangling symlink. Restore its target or remove the alias before starting."
-    fi
-done
 for name in "${core_files[@]}"; do
     path=$selected/$name
-    if exists "$path"; then
-        [[ -f $path ]] || fail "Expected a regular file at $path. Back up and resolve this path before starting."
-        if ! s6-setuidgid abc test -r "$path" || ! s6-setuidgid abc test -w "$path"; then
-            permission_error 'read or write' "$path"
-        fi
+    exists "$path" || continue
+    check_alias "$path"
+    [[ -f $path ]] || fail "Expected a regular file at $path. Back up and resolve this path before starting."
+    if ! s6-setuidgid abc test -r "$path" || ! s6-setuidgid abc test -w "$path"; then
+        permission_error 'read or write' "$path"
     fi
+done
+for name in "${state_dirs[@]}"; do
+    check_alias "$selected/$name"
 done
 
 # Exclude a running container using the selected data directory before writes.
@@ -231,10 +201,8 @@ if [[ -z $remembered && -n $xdg_root && $xdg_root != "$default_root" && $selecte
     ' bash "$volume" "$selected" "$remembered_file" || permission_error 'record the custom data directory in' "$remembered_file"
 fi
 
-# Run as the server user, with the same environment (including LinuxServer
-# FILE__ values), but without application JVM flags such as a suspend agent.
-# Java decodes environment bytes using the native locale, even when its default
-# file charset is UTF-8. Keep an inherited C/POSIX locale from corrupting secrets.
+# Preserve the service environment, but not JVM flags that can suspend setup.
+# Use a UTF-8 native locale so Java decodes environment values correctly.
 app=/app/suwayomi-server
 if ! s6-setuidgid abc env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS \
     LC_ALL=C.UTF-8 java -cp "$app/Suwayomi-Server.jar" "$app/Configure.java" "$selected" "$app/environment.tsv"; then

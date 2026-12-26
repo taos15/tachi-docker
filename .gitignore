@@ -5,4 +5,4 @@ __pycache__/
 
 # Local deployment configuration and secrets
 .env
-/examples/compose/secrets/
+/secrets/

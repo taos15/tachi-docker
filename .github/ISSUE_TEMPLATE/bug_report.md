@@ -5,19 +5,16 @@ title: ''
 labels: bug
 ---
 
-Search existing issues and check the [troubleshooting guide](https://github.com/taos15/tachi-docker/blob/main/docs/storage-and-lifecycle.md#troubleshooting) before reporting. Send extension bugs to the extension maintainer and server bugs that reproduce outside this image to [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/issues).
+Check the [README](https://github.com/taos15/tachi-docker#support) and search existing issues. Report server bugs that also occur outside this image to [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/issues).
 
 ## Environment
 
-- Image tag or digest and Suwayomi version:
-- Host OS, architecture and Docker version:
-- Deployment method and relevant port or volume mappings:
+- Image tag or digest, host architecture and Docker version:
+- Relevant port and volume mappings:
 
 ## Steps to reproduce
 
-1. Describe the first step and what to do next.
-
-## Expected and actual behavior
+Include the expected and actual behavior.
 
 ## Logs or configuration
 

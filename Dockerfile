@@ -4,8 +4,9 @@ FROM --platform=$BUILDPLATFORM ${LSIO_BASE} AS artifact
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends 7zip curl jq \
     && rm -rf /var/lib/apt/lists/*
-COPY scripts/suwayomi-release.sh /tmp/suwayomi-release.sh
 ARG SUWAYOMI_RELEASE=latest
+ARG SUWAYOMI_SHA256
+COPY scripts/suwayomi-release.sh /tmp/suwayomi-release.sh
 RUN sh /tmp/suwayomi-release.sh download "$SUWAYOMI_RELEASE" /out/Suwayomi-Server.jar
 
 FROM ${LSIO_BASE}

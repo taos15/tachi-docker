@@ -13,7 +13,6 @@ import java.math.BigDecimal;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -39,8 +38,8 @@ class Configure {
     private static final FileAttribute<Set<PosixFilePermission>> PRIVATE_MODE =
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
     private static final ConfigRenderOptions RENDER = ConfigRenderOptions.concise();
-    private static final Pattern NAME = Pattern.compile("[A-Z][A-Z0-9_]*");
-    private static final Pattern KEY = Pattern.compile("server\\.[a-zA-Z][a-zA-Z0-9]*");
+    private static final ConfigParseOptions REQUIRED = ConfigParseOptions.defaults().setAllowMissing(false);
+    private static final String EDIT_GUIDANCE = " Review conflicting HOCON assignments and includes, or set the values in server.conf and remove the corresponding environment overrides.";
     private static final Pattern INTEGER = Pattern.compile("[+-]?[0-9]+");
     private static final Pattern DECIMAL = Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
     private static final Pattern LOG_SIZE = Pattern.compile("([0-9]+)(kb|KB|mb|MB|gb|GB)?");
@@ -113,9 +112,8 @@ class Configure {
         if (old != null && old.symlink() && !values.isEmpty()) {
             throw new Failure("Cannot apply environment overrides to a symlinked server.conf. Back it up and place a regular file at server.conf, or remove the overrides.");
         }
-        var required = ConfigParseOptions.defaults().setAllowMissing(false);
-        var defaults = ConfigFactory.parseResources("compat-reference.conf", required)
-                .withFallback(ConfigFactory.parseResources(REFERENCE, required));
+        var defaults = ConfigFactory.parseResources("compat-reference.conf", REQUIRED)
+                .withFallback(ConfigFactory.parseResources(REFERENCE, REQUIRED));
         boolean tighten = old != null && old.regular() && (old.mode() & 07777 & ~PRIVATE) != 0;
         if (old != null && values.isEmpty()) {
             // Validation alone uses the same decoding as Suwayomi. In
@@ -123,97 +121,77 @@ class Configure {
             if (!Files.isRegularFile(path) || Files.size(path) > CONFIG_LIMIT) {
                 throw new Failure("server.conf must resolve to a regular file within the configuration size limit.");
             }
-            try {
-                resolveFile(path, path, defaults);
-            } catch (ConfigException | StackOverflowError e) {
-                throw new Failure("Cannot parse or resolve server.conf and its includes. Check HOCON syntax and substitutions.");
-            }
+            validate(path, defaults);
             return new Plan(path, old, null, tighten);
         }
-        String original = old == null ? reference() : readRegular(path, CONFIG_LIMIT);
+        String original;
+        try {
+            original = old == null ? reference() : readRegular(path, CONFIG_LIMIT);
+        } catch (IOException e) {
+            throw new Failure("Cannot read server.conf as a regular UTF-8 file within the configuration size limit.");
+        }
         if (old == null) {
             values.put("server.initialOpenInBrowserEnabled", ConfigValueFactory.fromAnyRef(false));
             values.put("server.systemTrayEnabled", ConfigValueFactory.fromAnyRef(false));
         }
-
-        String candidate = original;
-        try {
-            var obsolete = values.keySet().stream().map(SUPERSEDED::get).filter(Objects::nonNull).toList();
-            if (!values.isEmpty()) {
-                ConfigDocument doc = document(original);
-                for (String key : obsolete) doc = doc.withoutPath(key);
-                for (var setting : values.entrySet()) {
-                    doc = doc.withValue(setting.getKey(), setting.getValue());
-                }
-                candidate = doc.render();
-            }
-            Config effective;
-            try {
-                effective = resolve(path, old, original, candidate, defaults, staged);
-            } catch (ConfigException e) {
-                if (values.isEmpty()) throw e;
-                // The original may already contain the late assignments from a
-                // prior boot. Keep it byte-identical rather than adding duplicates.
-                if (old != null) {
-                    try {
-                        Config current = resolveFile(path, path, defaults);
-                        if (obsolete.stream().noneMatch(current::hasPath)
-                                && values.entrySet().stream().allMatch(setting -> matches(current, setting.getKey(), setting.getValue()))) {
-                            return new Plan(path, old, null, tighten);
-                        }
-                    } catch (ConfigException ignored) {
-                        // The new assignments may fix an unresolved substitution.
-                    }
-                }
-                // The bundled ConfigDocument may not round-trip required(...)
-                // includes, or a substitution may require the override to come last.
-                candidate = appendAssignments(original, values);
-                effective = resolve(path, old, original, candidate, defaults, staged);
-            }
-            var masked = new LinkedHashMap<String, ConfigValue>();
-            for (var setting : values.entrySet()) {
-                if (!matches(effective, setting.getKey(), setting.getValue())) masked.put(setting.getKey(), setting.getValue());
-            }
-            for (String key : obsolete) {
-                if (effective.hasPath(key)) masked.put(key, ConfigValueFactory.fromAnyRef(null));
-            }
-            if (!masked.isEmpty()) {
-                candidate = appendAssignments(candidate, masked);
-                Config late = resolve(path, old, original, candidate, defaults, staged);
-                if (obsolete.stream().anyMatch(late::hasPath)
-                        || values.entrySet().stream().anyMatch(setting -> !matches(late, setting.getKey(), setting.getValue()))) {
-                    throw new Failure("Cannot apply every environment override to server.conf. Review conflicting HOCON assignments and includes.");
-                }
-            }
-        } catch (ConfigException | StackOverflowError e) {
-            throw new Failure("Cannot parse or resolve server.conf and its includes. Check HOCON syntax and substitutions.");
+        var settings = new LinkedHashMap<>(values);
+        for (String key : values.keySet()) {
+            String obsolete = SUPERSEDED.get(key);
+            if (obsolete != null) settings.put(obsolete, ConfigValueFactory.fromAnyRef(null));
         }
 
-        boolean changed = old == null || !original.equals(candidate);
+        String edited;
+        try {
+            ConfigDocument doc = ConfigDocumentFactory.parseString(original);
+            if (doc.render().equals(original)) {
+                for (var setting : settings.entrySet()) {
+                    doc = doc.withValue(setting.getKey(), setting.getValue());
+                }
+                edited = doc.render();
+            } else if (old != null) {
+                edited = appendOverrides(path, defaults, original, doc, settings);
+            } else {
+                throw new Failure("Cannot edit server.conf without changing its existing syntax." + EDIT_GUIDANCE);
+            }
+        } catch (ConfigException | StackOverflowError e) {
+            throw new Failure("Cannot edit server.conf. Check HOCON syntax and substitutions." + EDIT_GUIDANCE);
+        }
+
+        boolean changed = old == null || !original.equals(edited);
         if (changed && old != null && old.links() != 1) {
             throw new Failure("Cannot update a hard-linked server.conf. Back it up and place an independent regular file at server.conf.");
         }
-        return new Plan(path, old, changed ? staged.file(path.getParent()) : null, tighten);
-    }
-
-    private static Config resolve(Path path, Snapshot old, String original, String contents, Config defaults, Staging staged) throws IOException {
-        Path parsePath = path;
-        if (old == null || !original.equals(contents)) {
-            byte[] bytes = contents.getBytes(StandardCharsets.UTF_8);
-            if (bytes.length > CONFIG_LIMIT) throw new Failure("server.conf is larger than the configuration size limit.");
-            parsePath = staged.file(path.getParent());
-            try (var output = FileChannel.open(parsePath, WRITE, TRUNCATE_EXISTING, NOFOLLOW_LINKS)) {
-                var buffer = ByteBuffer.wrap(bytes);
-                while (buffer.hasRemaining()) output.write(buffer);
-            }
+        Path candidate = changed ? stage(path.getParent(), edited, staged) : path;
+        Config effective = validate(candidate, defaults);
+        if (settings.entrySet().stream().anyMatch(setting -> !matches(effective, setting.getKey(), setting.getValue()))) {
+            throw new Failure("Cannot apply every environment override to server.conf." + EDIT_GUIDANCE);
         }
-        return resolveFile(path, parsePath, defaults);
+        return new Plan(path, old, changed ? candidate : null, tighten);
     }
 
-    private static Config resolveFile(Path path, Path parsePath, Config defaults) {
+    private static Path stage(Path directory, String contents, Staging staged) throws IOException {
+        byte[] bytes = contents.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > CONFIG_LIMIT) throw new Failure("server.conf is larger than the configuration size limit.");
+        Path candidate = staged.file(directory);
+        try (var output = FileChannel.open(candidate, WRITE, TRUNCATE_EXISTING, NOFOLLOW_LINKS)) {
+            var buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) output.write(buffer);
+        }
+        return candidate;
+    }
+
+    private static Config validate(Path path, Config defaults) {
+        try {
+            return resolveFile(path, defaults);
+        } catch (ConfigException | StackOverflowError e) {
+            throw new Failure("Cannot parse or resolve server.conf and its includes. Check HOCON syntax and substitutions.");
+        }
+    }
+
+    private static Config resolveFile(Path path, Config defaults) {
         // Parse in the original directory so the bundled parser retains the
         // same relative, explicit, URL and classpath include semantics as Suwayomi.
-        Config user = ConfigFactory.parseFile(parsePath.toFile(), ConfigParseOptions.defaults().setAllowMissing(false));
+        Config user = ConfigFactory.parseFile(path.toFile(), REQUIRED);
         // The Android compatibility root overrides user config; other installed
         // defaults are fallbacks. Resolve the combined document like Suwayomi.
         Config base = ConfigFactory.parseMap(Map.of("androidcompat.rootDir", path.getParent().resolve("android-compat").toString()));
@@ -221,13 +199,28 @@ class Configure {
     }
 
     private static boolean matches(Config config, String path, ConfigValue expected) {
-        return config.hasPath(path) && expected.equals(config.getValue(path));
+        return expected.valueType() == ConfigValueType.NULL ? !config.hasPath(path)
+                : config.hasPath(path) && expected.equals(config.getValue(path));
     }
 
-    private static ConfigDocument document(String text) {
-        // Keep include nodes in the editable syntax tree. Only the full
-        // candidate parse should load them, in the actual data directory.
-        return ConfigDocumentFactory.parseString(text, ConfigParseOptions.defaults().setIncluder(new DocumentIncludes(false)));
+    private static String appendOverrides(Path path, Config defaults, String original, ConfigDocument doc,
+                                          Map<String, ConfigValue> settings) {
+        // The bundled ConfigDocument renderer does not round-trip some include directives.
+        // Keep the source intact and append only assignments that still need applying.
+        var pending = new LinkedHashMap<>(settings);
+        try {
+            Config current = resolveFile(path, defaults);
+            pending.entrySet().removeIf(setting -> matches(current, setting.getKey(), setting.getValue()));
+        } catch (ConfigException.UnresolvedSubstitution ignored) {
+            // The candidate may repair a substitution in the original.
+        }
+        if (pending.isEmpty()) return original;
+        for (String key : pending.keySet()) {
+            if (key.endsWith("Password") && doc.hasPath(key)) {
+                throw new Failure("Cannot replace an inline password while preserving include directives. Remove the old password assignment from server.conf before retrying.");
+            }
+        }
+        return appendAssignments(original, pending);
     }
 
     private static String appendAssignments(String text, Map<String, ConfigValue> settings) {
@@ -281,30 +274,13 @@ class Configure {
 
     private static List<Row> readMapping(Path path) throws IOException {
         var rows = new ArrayList<Row>();
-        var variables = new HashSet<String>();
-        var paths = new HashSet<String>();
         for (String line : readRegular(path, VALUE_LIMIT).split("\\R")) {
             if (line.isBlank() || line.startsWith("#")) continue;
             String[] fields = line.split("\t", -1);
             if (fields.length != 5) throw mappingError();
-            var row = new Row(fields[0], fields[1], fields[2], fields[3], fields[4]);
-            boolean metadata = row.type().equals("timezone") || row.type().equals("deprecated");
-            if (!NAME.matcher(row.name()).matches() || !variables.add(row.name())
-                    || (!row.secretFile().equals("-") && (!row.secretFile().equals(row.name() + "_FILE") || !variables.add(row.secretFile())))
-                    || (metadata ? !row.path().equals("-") : !KEY.matcher(row.path()).matches())
-                    || (!metadata && !row.alias() && !paths.add(row.path()))) throw mappingError();
-            switch (row.type()) {
-                case "int", "decimal" -> { if (!row.rule().equals("-") && !row.rule().matches("(?:0\\|)?[0-9]+(?:\\.[0-9]+)?:(?:[0-9]+(?:\\.[0-9]+)?|\\*)")) throw mappingError(); }
-                case "enum" -> { if (!row.rule().matches("[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*")) throw mappingError(); }
-                case "string" -> { if (!Set.of("-", "ipv4", "duration", "logsize", "time", "socksport").contains(row.rule())) throw mappingError(); }
-                case "array" -> { if (!Set.of("-", "stores").contains(row.rule())) throw mappingError(); }
-                case "object" -> { if (!Set.of("-", "conversions").contains(row.rule())) throw mappingError(); }
-                case "bool", "timezone", "deprecated", "legacy-mode", "legacy-string" -> { if (!row.rule().equals("-")) throw mappingError(); }
-                default -> throw mappingError();
-            }
-            rows.add(row);
+            rows.add(new Row(fields[0], fields[1], fields[2], fields[3], fields[4]));
         }
-        if (rows.isEmpty() || rows.stream().anyMatch(row -> row.alias() && !paths.contains(row.path()))) throw mappingError();
+        if (rows.isEmpty()) throw mappingError();
         return rows;
     }
 
@@ -456,7 +432,7 @@ class Configure {
         // The document API consumes exactly one value, not a configuration
         // fragment capable of setting arbitrary keys outside the mapped path.
         String text = ConfigDocumentFactory.parseString("value = null").withValueText("value", raw.strip()).render();
-        ConfigValue value = ConfigFactory.parseString(text, ConfigParseOptions.defaults().setIncluder(new DocumentIncludes(true)))
+        ConfigValue value = ConfigFactory.parseString(text, ConfigParseOptions.defaults().setIncluder(new RejectIncludes()))
                 .resolve(ConfigResolveOptions.noSystem()).getValue("value");
         if (row.type().equals("array")) {
             require(value instanceof ConfigList);
@@ -543,37 +519,26 @@ class Configure {
             return;
         }
         Path path = plan.path();
-        Path directory = path.getParent();
-        Path lockPath = directory.resolve(".server.conf.lock");
-        Snapshot lockState = Snapshot.read(lockPath);
-        if (lockState != null && (!lockState.regular() || lockState.links() != 1)) {
-            throw new Failure("Unsafe server.conf lock file. Inspect .server.conf.lock in the selected data directory before restarting.");
+        Path temporary = plan.candidate();
+        Snapshot created = Snapshot.read(temporary);
+        if (created == null || !created.regular() || created.links() != 1 || (created.mode() & 07777) != PRIVATE) {
+            throw new Failure("The staged server.conf is no longer a private regular file.");
         }
-        // Use a separate inode: the configuration's own inode is replaced at commit.
-        try (var channel = FileChannel.open(lockPath, Set.of(CREATE, READ, WRITE, NOFOLLOW_LINKS), PRIVATE_MODE);
-             FileLock lock = channel.tryLock()) {
-            if (lock == null) throw new Failure("Another configuration update is in progress; retry startup.");
-            unchanged(plan);
-            Path temporary = plan.candidate();
-            Snapshot created = Snapshot.read(temporary);
-            if (created == null || !created.regular() || created.links() != 1 || (created.mode() & 07777) != PRIVATE) {
-                throw new Failure("The staged server.conf is no longer a private regular file.");
+        if (plan.previous() != null) {
+            if (plan.previous().uid() != created.uid()) {
+                throw new Failure("server.conf is not owned by the service user. Match its owner to PUID before applying environment overrides.");
             }
-            if (plan.previous() != null) {
-                if (plan.previous().uid() != created.uid()) {
-                    throw new Failure("server.conf is not owned by the service user. Match its owner to PUID before applying environment overrides.");
-                }
-                if (plan.previous().gid() != created.gid()) Files.setAttribute(temporary, "unix:gid", plan.previous().gid(), NOFOLLOW_LINKS);
-            }
-            try (var output = FileChannel.open(temporary, WRITE, NOFOLLOW_LINKS)) {
-                output.force(true);
-            }
-            unchanged(plan);
-            try {
-                Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING);
-            } catch (IOException e) {
-                throw new Failure("Cannot atomically replace server.conf. If it is bind-mounted as a single file, mount the data directory instead or remove the environment overrides.");
-            }
+            if (plan.previous().gid() != created.gid()) Files.setAttribute(temporary, "unix:gid", plan.previous().gid(), NOFOLLOW_LINKS);
+        }
+        try (var output = FileChannel.open(temporary, WRITE, NOFOLLOW_LINKS)) {
+            output.force(true);
+        }
+        // The container initializer already holds the data-directory lock.
+        unchanged(plan);
+        try {
+            Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING);
+        } catch (IOException e) {
+            throw new Failure("Cannot atomically replace server.conf. If it is bind-mounted as a single file, mount the data directory instead or remove the environment overrides.");
         }
     }
 
@@ -614,16 +579,14 @@ class Configure {
         }
     }
 
-    /** Keep includes uninterpreted when editing; reject them in environment values. */
-    private record DocumentIncludes(boolean reject) implements ConfigIncluder, ConfigIncluderFile, ConfigIncluderURL, ConfigIncluderClasspath {
+    private static final class RejectIncludes implements ConfigIncluder, ConfigIncluderFile, ConfigIncluderURL, ConfigIncluderClasspath {
         @Override public ConfigIncluder withFallback(ConfigIncluder fallback) { return this; }
         @Override public ConfigObject include(ConfigIncludeContext context, String name) { return result(); }
         @Override public ConfigObject includeFile(ConfigIncludeContext context, File file) { return result(); }
         @Override public ConfigObject includeURL(ConfigIncludeContext context, URL url) { return result(); }
         @Override public ConfigObject includeResources(ConfigIncludeContext context, String name) { return result(); }
         private ConfigObject result() {
-            if (reject) throw new Failure("Includes are not allowed in environment values.");
-            return ConfigFactory.empty().root();
+            throw new Failure("Includes are not allowed in environment values.");
         }
     }
 }

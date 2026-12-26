@@ -1,6 +1,6 @@
 **
 !Dockerfile
-!scripts/
-!scripts/suwayomi-release.sh
 !root/
 !root/**
+!scripts/
+!scripts/suwayomi-release.sh
