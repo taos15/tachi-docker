@@ -6,8 +6,8 @@ Preserve LinuxServer conventions and existing installations while updating the S
 | --- | --- | --- |
 | 1. Build foundation | Complete | Pin the LinuxServer base and use a compatible Java runtime. Build for AMD64 and ARM64, validate automatic and pinned upstream artifacts, and prevent historical builds from rolling back `latest`. |
 | 2. Storage and lifecycle | Complete | Preserve existing `/config` data without destructive migration. Verify permissions, effective-bind readiness, stop and restart behavior, and H2 integrity on disposable data. |
-| 3. Environment and secrets | Ready to commit | Verify upstream mappings, types, precedence, and legacy aliases. Apply HOCON changes atomically; preserve saved settings on failure and test unset values, `false`, zero, structured values, and secrets. |
-| 4. Integrations and deployment | Planned | Test H2 and PostgreSQL persistence and recovery, and FlareSolverr-compatible solvers including Byparr. Supply validated Compose examples. Do not migrate H2 to PostgreSQL automatically. |
+| 3. Environment and secrets | Complete | Verify upstream mappings, types, precedence, and legacy aliases. Apply HOCON changes atomically; preserve saved settings on failure and test unset values, `false`, zero, structured values, and secrets. |
+| 4. Integrations and deployment | Ready to commit | Test H2 and PostgreSQL persistence and recovery, and FlareSolverr-compatible solvers including Byparr. Supply validated Compose examples. Do not migrate H2 to PostgreSQL automatically. |
 | 5. JVM and WebView | Planned | Verify JVM tuning without overriding operator options. Establish where KCEF works on Alpine or document its limits; keep external solvers independent of KCEF. |
 | 6. CI and upstream drift | Planned | Automate focused builds and integration checks on both architectures. Report upstream changes to settings and runtime requirements without executing upstream scripts; protect publication. |
 | 7. Documentation and release review | Planned | Verify the published usage, configuration reference, examples, upgrade guidance, and maintenance procedures against the final implementation. |

@@ -1,0 +1,39 @@
+services:
+  tachidesk:
+    environment:
+      DATABASE_TYPE: POSTGRESQL
+      DATABASE_URL: postgresql://postgresql:5432/suwayomi
+      DATABASE_USERNAME: suwayomi
+      DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
+      DATABASE_SCHEMA: suwayomi
+      USE_HIKARI_CONNECTION_POOL: "true"
+      HIKARI_MAX_POOL_SIZE: "6"
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    secrets:
+      - postgres_password
+
+  postgresql:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: suwayomi
+      POSTGRES_USER: suwayomi
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "suwayomi", "-d", "suwayomi"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+
+volumes:
+  postgres-data:

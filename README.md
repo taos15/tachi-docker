@@ -39,6 +39,7 @@ Open <http://127.0.0.1:4567>. Set `PUID` and `PGID` to the output of `id -u` and
 
 | Document | Contents |
 |---|---|
+| [Compose examples](docs/compose.md) | H2, PostgreSQL, solver and secret-file stacks |
 | [Storage, networking and lifecycle](docs/storage-and-lifecycle.md) | Configuration, backup, upgrade and troubleshooting |
 | [Build and maintenance](docs/build.md) | Release selection, image builds and publishing |
 | [Contributing](CONTRIBUTING.md) | How to work on this repository |

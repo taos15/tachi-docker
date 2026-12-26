@@ -32,7 +32,7 @@ An invalid value stops startup and leaves `server.conf` unchanged. See [Troubles
 
 ## Example
 
-Save this as `compose.env.yaml` beside the [Compose file](storage-and-lifecycle.md#configuration):
+Save this as `compose.env.yaml` beside the [base Compose file](../examples/compose/compose.yaml). Use this example instead of the `auth-secret.yaml` overlay if you also want to set download and update options:
 
 ```yaml
 services:
@@ -53,10 +53,10 @@ services:
 
 secrets:
   auth_password:
-    file: ./auth_password.txt
+    file: ./secrets/auth_password
 ```
 
-Replace the example store URL, put the password in `auth_password.txt`, then run:
+Replace the example store URL and [prepare the authentication secret](compose.md#authentication-secret), then run:
 
 ```sh
 docker compose -f compose.yaml -f compose.env.yaml up -d
@@ -64,7 +64,7 @@ docker compose -f compose.yaml -f compose.env.yaml up -d
 
 Quote booleans and numbers in YAML. In a Compose file, write a literal `$` as `$$`.
 
-Settings for PostgreSQL, the SOCKS proxy and FlareSolverr are saved in the same way, but the repository's tests do not connect to those services.
+See [Compose deployments](compose.md) for PostgreSQL and FlareSolverr-compatible solvers. SOCKS settings are saved the same way; the integration tests do not exercise a SOCKS proxy.
 
 ## Passwords and secrets
 

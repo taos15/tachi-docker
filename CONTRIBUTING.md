@@ -36,6 +36,7 @@ docker compose -f devCompose.yml down --volumes
 | Release selection or promotion | [Offline tests](docs/build.md#tests) |
 | `Dockerfile` or base image | [Platform builds](docs/build.md#build-for-both-platforms), [base updates](docs/build.md#update-the-base-image) |
 | Startup, storage, permissions, networking or shutdown | [Lifecycle test](docs/build.md#lifecycle-test) |
+| Database or solver configuration | [Database and solver integration tests](docs/build.md#database-and-solver-integration-tests) |
 | Workflows | [Publication guards](docs/build.md#publication) |
 
 Server and WebUI development happens upstream, in [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) and [Suwayomi-WebUI](https://github.com/Suwayomi/Suwayomi-WebUI).

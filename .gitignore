@@ -22,3 +22,4 @@ scripts/rcedit-*
 
 # ignore secrets
 .env
+/examples/compose/secrets/

@@ -15,26 +15,7 @@ This guide covers images built from the current repository; [published images](.
 
 Server settings can also be set through [environment variables](environment.md), in the WebUI, or in `server.conf` while the container is stopped. A variable replaces the saved setting at every start, and the value stays after you remove the variable. The container disables automatic browser opening and the system tray.
 
-With Docker Compose, after building the image:
-
-```yaml
-services:
-  tachidesk:
-    image: tachi-docker:local
-    container_name: tachidesk
-    restart: unless-stopped
-    environment:
-      PUID: 1000
-      PGID: 1000
-    ports:
-      - "127.0.0.1:4567:4567"
-    volumes:
-      - tachidesk-config:/config
-
-volumes:
-  tachidesk-config:
-    name: tachidesk-config
-```
+For Docker Compose examples with H2, PostgreSQL, an optional solver and secret files, see [Compose deployments](compose.md).
 
 ## Network access
 
@@ -65,6 +46,8 @@ A selected custom directory (other than the default or `/config`) is recorded in
 To change locations, stop the container, [back up](#back-up-and-restore), move the data so only one location has it, and remove the record. Then start with the new setting.
 
 ## Back up and restore
+
+These commands cover `/config`. If you use PostgreSQL, also [back up the database](compose.md#back-up-and-restore).
 
 Stop the container, then archive the volume into the current directory:
 

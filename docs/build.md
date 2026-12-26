@@ -96,6 +96,20 @@ Using disposable, network-isolated `linux/amd64` containers, it checks that exis
 
 It does not cover ARM64 runtime behavior, published ports or alternative data locations (`XDG_DATA_HOME`, flat layouts, conflicts and symlinks).
 
+### Database and solver integration tests
+
+Run these after changing database or solver configuration, startup or the packaged Suwayomi release. They start disposable Docker containers; they do not use your deployment or its data. Build `tachi-docker:local` first, and fetch the test images:
+
+```sh
+docker pull postgres:17.12-alpine
+docker pull ghcr.io/flaresolverr/flaresolverr:v3.5.2
+docker pull ghcr.io/thephaseless/byparr:3.1.1
+sh tests/test-database-integration.sh tachi-docker:local
+python3 tests/test-solver-integration.py tachi-docker:local
+```
+
+Use the [lifecycle test](#lifecycle-test) for the default H2 database. Run the PostgreSQL test as a non-root user on Linux with `jq`; it checks database-backed application operations, including after a restart and an outage. The solver test needs Python 3 and uses a local HTTP fixture rather than a third-party site. See [Compose deployments](compose.md) for deployment examples.
+
 ## Publication
 
 > [!WARNING]
