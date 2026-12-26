@@ -1,0 +1,32 @@
+#!/bin/bash
+set -eu
+
+data_root=$1
+shift
+
+# Hold the lock across exec, without a wrapper between s6 and Java. This
+# excludes configuration edits by other containers using this image.
+exec 9<"$data_root"
+if ! flock -n 9; then
+    echo 'Suwayomi: Cannot lock the data directory. Stop the other container using it and check that the volume supports flock.' >&2
+    exit 1
+fi
+
+profile=$data_root/cache/kcef
+if [[ -L $profile/SingletonLock ]]; then
+    # Upstream can leave these links after even a graceful exit. Do not
+    # clear them if a CEF subprocess may have survived a local JVM crash,
+    # or if the profile uses an independently shared or redirected path.
+    if [[ $(realpath -e -- "$profile") == "$profile" &&
+          $(findmnt -n -o TARGET --target "$profile") == /config &&
+          $(readlink -- "$profile/SingletonLock") =~ ^[a-zA-Z0-9_.-]+-[1-9][0-9]*$ ]] &&
+       ! pgrep -x 'cef_server|jcef_helper|chrome|chromium' >/dev/null; then
+        for name in SingletonSocket SingletonCookie SingletonLock; do
+            if [[ -L $profile/$name ]]; then
+                rm -f -- "$profile/$name" || echo 'Suwayomi: Could not clear a stale Chromium profile link.' >&2
+            fi
+        done
+    fi
+fi
+
+exec java "$@"

@@ -5,7 +5,7 @@ set -eu
 # default port must not make a not-yet-started or failed server look healthy.
 pid=$(s6-svstat -o pid /run/service/svc-tachidesk 2>/dev/null) || exit 1
 [ "$pid" -gt 0 ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = java ] || exit 1
-endpoints=$(s6-setuidgid abc busybox netstat -tlnpW 2>/dev/null | \
+endpoints=$(LC_ALL=C s6-setuidgid abc netstat -tlnpW 2>/dev/null | \
     awk -v owner="$pid/java" '$1 ~ /^tcp/ && $6 == "LISTEN" && $7 == owner {print $4}')
 
 serves_http() {

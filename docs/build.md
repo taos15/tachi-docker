@@ -18,7 +18,7 @@ release=$(sh scripts/suwayomi-release.sh resolve) &&
   docker build --build-arg SUWAYOMI_RELEASE="$release" -t tachi-docker:local .
 ```
 
-With `latest`, Docker can reuse a cached download after upstream publishes a new release. `devCompose.yml` also reads `SUWAYOMI_RELEASE` from your environment. Alpine packages are not pinned to a snapshot.
+With `latest`, Docker can reuse a cached download after upstream publishes a new release. `devCompose.yml` also reads `SUWAYOMI_RELEASE` from your environment. Ubuntu packages are not pinned to a snapshot.
 
 The build requires exactly one uploaded `Suwayomi-Server-<tag>.jar` at the expected URL. It checks size, GitHub's SHA-256 digest when supplied, ZIP integrity and the `Main-Class` entry. A missing digest is reported, and no signature is verified. Keep `7zip` as the archive checker: Info-ZIP can reject the ZIP64 JAR.
 
@@ -42,17 +42,19 @@ This publishes nothing. A successful build does not show that either image runs 
 
 ## Update the base image
 
-`LSIO_BASE`, at the top of `Dockerfile`, pins the LinuxServer Alpine version and index digest.
+`LSIO_BASE`, at the top of `Dockerfile`, pins the LinuxServer Ubuntu release name and index digest.
 
-1. Find the latest stable numbered [LinuxServer Alpine release](https://github.com/linuxserver/docker-baseimage-alpine/releases) and inspect it, replacing `3.25`:
+1. Inspect the [LinuxServer Ubuntu image](https://github.com/linuxserver/docker-baseimage-ubuntu/releases) for the release you want:
 
    ```sh
-   docker buildx imagetools inspect ghcr.io/linuxserver/baseimage-alpine:3.25
+   docker buildx imagetools inspect ghcr.io/linuxserver/baseimage-ubuntu:resolute
    ```
 
-2. Confirm `linux/amd64` and `linux/arm64` are listed. Update the version and the **top-level index digest** together, not a platform or attestation digest.
-3. Read the [Alpine release notes](https://alpinelinux.org/releases/) and LinuxServer changes for every version you skip. Check Java availability on both platforms, s6 services, and the health check's tools (`curl`, BusyBox `netstat`, `s6-svstat`).
-4. Build both platforms, run the [lifecycle test](#lifecycle-test), and check image decoding and encoding. Keep `openjdk25-jre` or an equivalent with native JPEG support; the headless package lacks it.
+2. Confirm `linux/amd64` and `linux/arm64` are listed. Update the release name and the **top-level index digest** together, not a platform or attestation digest.
+3. Read the LinuxServer changes, and for a new Ubuntu release its release notes ([26.04](https://documentation.ubuntu.com/release-notes/26.04/)). Check package names on both platforms, s6 services, `FILE__` handling and the tools the scripts use (`curl`, `netstat`, `s6-svstat`, `flock`, `findmnt`, `pgrep`).
+4. Build both platforms, then run the [lifecycle test](#lifecycle-test) and the [WebView test](#webview-test), and check image decoding and encoding.
+
+Keep the full `openjdk-25-jre`: CEF startup loads `libjawt.so`, which the headless package does not provide. Keep `xvfb` and the browser libraries and fonts. The image deliberately contains no browser; Suwayomi [downloads it](webview.md#browser-download).
 
 ## Tests
 
@@ -96,6 +98,23 @@ Using disposable, network-isolated `linux/amd64` containers, it checks that exis
 
 It does not cover ARM64 runtime behavior, published ports or alternative data locations (`XDG_DATA_HOME`, flat layouts, conflicts and symlinks).
 
+### WebView test
+
+Publication CI does not run this test; the manual ARM64 workflow below does. Run it after changing the base image, browser libraries, Xvfb, service startup or shutdown, or the packaged Suwayomi release. It needs Node.js 22 or newer and Docker on native Linux (not emulation), with outbound access to [download the browser](webview.md#browser-download).
+
+```sh
+docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:local .
+node tests/test-webview.cjs tachi-docker:local
+```
+
+[The test](../tests/test-webview.cjs) uses disposable containers and volumes. It checks that disabled WebView downloads and starts no browser, then downloads CEF, renders a local page, stops during an active WebView, and reuses the installation and H2 data after a restart and in a replacement container without outbound access. It does not cover enabling WebView on a running server, a CEF version change, redirected or separately mounted profiles, or external sites.
+
+For `linux/arm64`, the [Native ARM64 WebView validation](../.github/workflows/kcef-arm64.yml) workflow builds and runs the same test on a GitHub-hosted ARM64 runner. It is manual, has read-only repository permission and publishes nothing. GitHub requires the workflow file on the default branch before you can [run it](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow):
+
+```sh
+gh workflow run kcef-arm64.yml --ref REPLACE_WITH_BRANCH
+```
+
 ### Database and solver integration tests
 
 Run these after changing database or solver configuration, startup or the packaged Suwayomi release. They start disposable Docker containers; they do not use your deployment or its data. Build `tachi-docker:local` first, and fetch the test images:
@@ -135,7 +154,7 @@ When changing workflows or scripts, preserve these guards: the `tachi-image-publ
 
 The guards have limits:
 
-- Rebuilding a release overwrites its version tag and can reuse the cached JAR and Alpine packages. Pin an image digest for a fixed image.
+- Rebuilding a release overwrites its version tag and can reuse the cached JAR and Ubuntu packages. Pin an image digest for a fixed image.
 - Queue order is not version order.
 - Upstream can change between the final check and the registry write. A later run handles the new release.
 - Reruns of older workflow definitions and writes from elsewhere bypass the current guards.

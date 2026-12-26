@@ -90,6 +90,7 @@ LinuxServer's `FILE__NAME=/path` sets `NAME` from a file before the settings are
 
 - A missing `FILE__` source does **not** stop startup. LinuxServer logs `cannot find secret` and the variable keeps its previous value, if any. The server can then start with an old password.
 - The secret becomes an environment variable inside the container.
+- One trailing line feed is removed; other line feeds and carriage returns are kept. A file that holds only a line feed leaves the variable unset, so, like an empty value, it sets nothing.
 - `_FILE` overrides a value supplied through `FILE__`.
 
 ## Legacy variables
@@ -106,11 +107,11 @@ To disable authentication, set `AUTH_MODE=none`. `BASIC_AUTH_ENABLED=false` leav
 
 When you override the authentication mode, username, password or extension stores, the matching old `basicAuth*` or `extensionRepos` key is removed from `server.conf`, or masked with `null` if it comes from an include, so that the server's migration cannot overwrite your value. Other configuration migrations are left to the server.
 
-## SyncYomi and WebView
+## SyncYomi
 
 `SYNCYOMI_API_KEY` and `SYNCYOMI_API_KEY_FILE` are ignored with a warning, and the file is not read. SyncYomi is now configured per user and has no `server.conf` key.
 
-`KCEF_ENABLED` only saves the setting. WebView (KCEF) is not supported on this image.
+For `KCEF_ENABLED`, see [WebView](webview.md#turn-webview-on-or-off).
 
 ## Existing `server.conf` files
 

@@ -21,13 +21,15 @@ For Docker Compose examples with H2, PostgreSQL, an optional solver and secret f
 
 The `127.0.0.1:4567:4567` mapping limits access to the Docker host. Docker Engine older than 28.0.0 [can still expose such ports to the local network segment](https://docs.docker.com/engine/network/port-publishing/).
 
-For LAN or public access, publish on the required host address. First enable authentication in the server settings, restrict access with a firewall or VPN, and use TLS over untrusted networks.
+For LAN or public access, publish on the required host address. First enable authentication in the server settings, restrict access with a firewall or VPN, and use TLS over untrusted networks. WebView runs an unsandboxed browser; read [WebView security](webview.md#security).
 
 If you change the listen port, change the container side of the mapping too. With bridge networking, a loopback `BIND_IP` is unreachable through a published port. With host networking, mappings do not apply; set `BIND_IP=127.0.0.1` to stay local.
 
 ## Storage
 
-Mount persistent storage at `/config`, which must not be a symlink. The default data directory, `/config/.local/share/Tachidesk`, holds settings, the H2 database, extensions, logs, backups, the local source and downloads.
+Mount persistent storage at `/config`, which must not be a symlink. The default data directory, `/config/.local/share/Tachidesk`, holds settings, the H2 database, extensions, logs, backups, the local source and downloads. It also holds the [WebView browser and profile](webview.md#files-and-reuse) in `bin/kcef` and `cache/kcef`.
+
+Run only one container per data directory; see [the locking rules](webview.md#one-container-per-data-directory), which apply with WebView disabled too.
 
 Backups, the local source and downloads can be moved in the server settings, including to volumes outside `/config`. Give `PUID`/`PGID` the required access and back up those volumes separately. The startup check rejects links from core files and built-in data directories to targets outside `/config`.
 
@@ -77,6 +79,8 @@ For a bind mount, archive the host directory with ownership preserved.
 
 A newer server can migrate the database, so keep a backup and the previous image.
 
+An installation without a saved `server.kcefEnabled = false` has [WebView](webview.md) enabled. It downloads the browser at startup if the installation is missing or its version does not match. To prevent this, set `KCEF_ENABLED=false` when you recreate the container.
+
 1. Find the current mounts and environment with `docker inspect tachidesk`. Reuse the same `/config` storage. The output can include passwords.
 
    Check every variable against [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), including aliases and `_FILE` variants. One that an older image ignored can now replace a saved setting or, if invalid, stop startup. `BIND_IP` and `BIND_PORT` values are now [saved to `server.conf`](environment.md#how-settings-are-saved), so removing them no longer restores the previous address or port.
@@ -98,7 +102,7 @@ To roll back, run `tachi-docker:previous` with a volume restored from the backup
 
 ## Health and shutdown
 
-The health check requests `/` on the server's listening ports and accepts 2xx, 3xx, 401, 403 and 404. Healthy means the HTTP listener responds, not that the database, sources or WebUI work.
+The health check requests `/` on the server's listening ports and accepts 2xx, 3xx, 401, 403 and 404. Healthy means the HTTP listener responds, not that the database, sources, WebUI or WebView work.
 
 Use `docker stop` or `docker compose stop` so the server can close its database.
 
@@ -128,9 +132,11 @@ Back up before you move data or change ownership.
 | `configure: Cannot read or validate server.conf` | Check that the file and its includes are readable. With overrides set, save `server.conf` as UTF-8. |
 | `configure: Cannot restrict permissions` (startup continues) | Check the file's owner, links and mode. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
 | Other `configure:` message | Follow the message. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
+| `Cannot lock` the data directory | Stop the other container that uses it, and check that the volume [supports `flock`](webview.md#one-container-per-data-directory). |
+| WebView, CEF or Xvfb errors | See [WebView troubleshooting](webview.md#troubleshooting). |
 | Unhealthy or unreachable | Check startup errors, the port mapping and `BIND_IP`. First start can take longer. |
 | Older image exits with code 137 on stop | It can stall in shutdown without running out of memory. Back up and upgrade. |
 
 ## Platform support
 
-The image targets `linux/amd64` and `linux/arm64`. WebView (KCEF) is not a supported feature.
+The image targets `linux/amd64` and `linux/arm64`. [WebView](webview.md) is supported on `linux/amd64`. On `linux/arm64` it is not yet validated on native hardware; see the [WebView test](build.md#webview-test).

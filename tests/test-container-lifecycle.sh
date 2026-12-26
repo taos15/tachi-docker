@@ -290,7 +290,10 @@ docker run --rm --interactive --pull=never --network none --label "$label" --no-
             IFS= read -r password
             printf "%s\n" "$password" > "$1/$source"
         done
-        chown "$2" "$1" "$1/upstream" "$1/linuxserver"
+        printf "left\nright\n\n\n" > "$1/multiline"
+        printf "CRLF\r\n" > "$1/crlf"
+        : > "$1/empty"
+        chown "$2" "$1" "$1"/*
     ' sh "$secret_dir" "$puid:$pgid" <<'SYNTHETIC_PASSWORDS'
 fixture "quoted" 'apostrophe' \ / & $ #
 linuxserver & $ / \ "fallback"
@@ -324,8 +327,28 @@ auth_ready upstream
 normal_stop
 pass 'AUTH_PASSWORD_FILE supplies the exact password; server.conf is private'
 
-start auth-linuxserver "$env_config" "$candidate" --env "FILE__AUTH_PASSWORD=$secret_dir/linuxserver"
+# Command substitution would discard the very newlines this tests. Remove a
+# sentinel after substitution instead, without putting real credentials in env.
+file_env_direct=$(printf 'direct\n\n.')
+file_env_direct=${file_env_direct%.}
+start auth-linuxserver "$env_config" "$candidate" --env "FILE__AUTH_PASSWORD=$secret_dir/linuxserver" \
+    --env "FILE__TACHI_TEST_MULTILINE=$secret_dir/multiline" \
+    --env "FILE__TACHI_TEST_CRLF=$secret_dir/crlf" \
+    --env "FILE__TACHI_TEST_EMPTY=$secret_dir/empty" --env TACHI_TEST_EMPTY=overridden \
+    --env "FILE__TACHI_TEST_MISSING=$secret_dir/missing" --env "TACHI_TEST_MISSING=$file_env_direct" \
+    --env "FILE__TACHI_TEST_ABSENT=$secret_dir/missing" \
+    --env "TACHI_TEST_DIRECT=$file_env_direct"
 auth_ready linuxserver
+docker exec "$current" /usr/bin/with-contenv sh -ec '
+    expected=$(printf "left\nright\n\n.")
+    [ "$TACHI_TEST_MULTILINE" = "${expected%.}" ]
+    [ "$TACHI_TEST_CRLF" = "$(printf "CRLF\r")" ]
+    [ -z "${TACHI_TEST_EMPTY+x}" ]
+    [ -z "${TACHI_TEST_ABSENT+x}" ]
+    expected=$(printf "direct\n\n.")
+    [ "$TACHI_TEST_DIRECT" = "${expected%.}" ]
+    [ "$TACHI_TEST_MISSING" = "${expected%.}" ]
+' || fail 'LinuxServer FILE__ and direct values were not preserved in the service environment'
 normal_stop
 config_snapshot=$(snapshot_config "$env_config")
 
@@ -333,7 +356,7 @@ start auth-saved "$env_config" "$candidate"
 auth_ready linuxserver
 normal_stop
 assert_config_unchanged "$env_config"
-pass 'LinuxServer FILE__AUTH_PASSWORD works and persists after removing the variable'
+pass 'LinuxServer FILE__AUTH_PASSWORD persists; service env preserves embedded newlines, CRLF, direct and missing values'
 
 logged() { docker logs "$current" 2>&1 | grep -Fq "$1"; }
 

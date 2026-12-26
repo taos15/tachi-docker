@@ -3,7 +3,8 @@
 
 set -eu
 
-if ! IFS= read -r data_root < /run/tachidesk/data-root || [[ -z $data_root ]]; then
+runtime=/run/tachidesk
+if ! IFS= read -r data_root < "$runtime/data-root" || [[ -z $data_root ]]; then
     echo 'Suwayomi: persistent data initialization did not complete; see init-tachidesk-config logs.' >&2
     exit 1
 fi
@@ -14,4 +15,16 @@ options=(
     "-D$prefix.initialOpenInBrowserEnabled=false"
 )
 
-exec s6-setuidgid abc java "${options[@]}" -jar /app/suwayomi-server/Suwayomi-Server.jar
+for ((attempt=0; attempt<50; attempt++)); do
+    [[ -s $runtime/x-display && -S /tmp/.X11-unix/X99 ]] && break
+    sleep 0.1
+done
+if [[ ! -s $runtime/x-display || ! -S /tmp/.X11-unix/X99 ]]; then
+    echo 'Suwayomi: Xvfb did not become ready; waiting for the display service before starting Java.' >&2
+    exit 1
+fi
+
+# Keep the display available for live WebUI enablement. Suwayomi manages the
+# native installation and loads it only when a WebView is requested.
+exec s6-setuidgid abc env HOME=/config DISPLAY=:99 DBUS_SESSION_BUS_ADDRESS=disabled: \
+    /usr/local/bin/tachidesk-java "$data_root" "${options[@]}" -jar /app/suwayomi-server/Suwayomi-Server.jar

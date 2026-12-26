@@ -216,6 +216,10 @@ for name in "${core_files[@]}"; do
     fi
 done
 
+# Exclude a running container using the selected data directory before writes.
+exec 9<"$selected"
+flock -n 9 || fail 'Cannot lock the Suwayomi data directory. Stop the other container using it and check that the volume supports flock.'
+
 if [[ -z $remembered && -n $xdg_root && $xdg_root != "$default_root" && $selected == "$xdg_root" ]]; then
     # Publish without overwriting a pre-existing marker (including a symlink).
     s6-setuidgid abc bash -eu -c '

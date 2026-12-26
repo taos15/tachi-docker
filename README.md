@@ -2,7 +2,7 @@
 
 A container image for [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server), a manga reader server that runs [Tachiyomi](https://tachiyomi.org/) extensions. Suwayomi is independent software, not a fork of Tachiyomi.
 
-The image is built on [LinuxServer.io Alpine](https://github.com/linuxserver/docker-baseimage-alpine) and packages a release from [Suwayomi-Server-preview](https://github.com/Suwayomi/Suwayomi-Server-preview/releases).
+The image is built on [LinuxServer.io Ubuntu](https://github.com/linuxserver/docker-baseimage-ubuntu) 26.04 (Resolute) and packages a release from [Suwayomi-Server-preview](https://github.com/Suwayomi/Suwayomi-Server-preview/releases).
 
 ## Quick start
 
@@ -31,6 +31,8 @@ Open <http://127.0.0.1:4567>. Set `PUID` and `PGID` to the output of `id -u` and
 > [!WARNING]
 > Suwayomi does not require a login by default. Read [Network access](docs/storage-and-lifecycle.md#network-access) before changing the port mapping.
 
+[WebView](docs/webview.md) is enabled by default, so the server downloads a browser when it starts. To prevent this, add `-e KCEF_ENABLED=false` to `docker run`.
+
 ### Published image
 
 `ghcr.io/taos15/tachi-docker` provides `latest` and per-release tags. A published image can lag behind this repository and may not behave as these documents describe. Build locally to get the current behavior.
@@ -41,6 +43,7 @@ Open <http://127.0.0.1:4567>. Set `PUID` and `PGID` to the output of `id -u` and
 |---|---|
 | [Compose examples](docs/compose.md) | H2, PostgreSQL, solver and secret-file stacks |
 | [Storage, networking and lifecycle](docs/storage-and-lifecycle.md) | Configuration, backup, upgrade and troubleshooting |
+| [WebView (KCEF)](docs/webview.md) | Browser download, files, security and recovery |
 | [Build and maintenance](docs/build.md) | Release selection, image builds and publishing |
 | [Contributing](CONTRIBUTING.md) | How to work on this repository |
 | [Modernization plan](docs/modernization-plan.md) | Scope and progress |

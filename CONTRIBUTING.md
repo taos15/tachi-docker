@@ -1,6 +1,6 @@
 # Contributing
 
-This repository packages the [Suwayomi Server preview](https://github.com/Suwayomi/Suwayomi-Server-preview) on LinuxServer.io Alpine. Participation is covered by the [code of conduct](CODE_OF_CONDUCT.md).
+This repository packages the [Suwayomi Server preview](https://github.com/Suwayomi/Suwayomi-Server-preview) on LinuxServer.io Ubuntu. Participation is covered by the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Report an issue
 
@@ -36,6 +36,7 @@ docker compose -f devCompose.yml down --volumes
 | Release selection or promotion | [Offline tests](docs/build.md#tests) |
 | `Dockerfile` or base image | [Platform builds](docs/build.md#build-for-both-platforms), [base updates](docs/build.md#update-the-base-image) |
 | Startup, storage, permissions, networking or shutdown | [Lifecycle test](docs/build.md#lifecycle-test) |
+| WebView, Xvfb or browser libraries | [WebView test](docs/build.md#webview-test) |
 | Database or solver configuration | [Database and solver integration tests](docs/build.md#database-and-solver-integration-tests) |
 | Workflows | [Publication guards](docs/build.md#publication) |
 
