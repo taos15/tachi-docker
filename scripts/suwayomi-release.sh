@@ -239,11 +239,10 @@ get_metadata() {
         get "$@"
     fi
 }
-get_metadata || fail "could not fetch metadata for '$request'"
-unset token
-
 # Normalize one release and one exact JAR. Do not follow an asset URL from metadata.
-metadata=$(jq -ers --arg request "$request" --arg expected "$expected" --arg pattern "$tag_pattern" '
+read_metadata() {
+    get_metadata || fail "could not fetch metadata for '$request'"
+    jq -ers --arg request "$request" --arg expected "$expected" --arg pattern "$tag_pattern" '
     select(length == 1) | .[0]
     | (.tag_name | strings | select(test($pattern))) as $tag
     | select($tag != "latest" and ($request == "latest" or $tag == $request))
@@ -254,10 +253,19 @@ metadata=$(jq -ers --arg request "$request" --arg expected "$expected" --arg pat
     | (if $digest == "" and $expected == ""
        then [.size | numbers | select(. > 0 and . == floor)][0] // "" else "" end) as $size
     | [$tag, $digest, $size] | join("|")
-' "$work/release.json") || fail "invalid release or JAR metadata for '$request'"
-IFS='|' read -r tag digest size <<EOF
+' "$work/release.json" || fail "invalid release or JAR metadata for '$request'"
+}
+
+if [ "$request" != latest ] && [ -n "$expected" ]; then
+    # CI already resolved this exact upstream JAR; verify its bytes directly.
+    tag=$request digest='' size=''
+else
+    metadata=$(read_metadata)
+    IFS='|' read -r tag digest size <<EOF
 $metadata
 EOF
+fi
+unset token
 name=Suwayomi-Server-$tag.jar
 url=https://github.com/$repo/releases/download/$tag/$name
 
