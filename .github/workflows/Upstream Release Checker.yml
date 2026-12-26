@@ -6,30 +6,45 @@ on:
 
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  check-and-trigger:
-    runs-on: ubuntu-latest
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      contents: write # Required to send repository_dispatch.
+      contents: read
+    outputs:
+      suwayomi_release: ${{ steps.resolve.outputs.suwayomi_release }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Resolve latest upstream release
         id: resolve
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           release=$(sh scripts/suwayomi-release.sh resolve)
           printf 'suwayomi_release=%s\n' "$release" >> "$GITHUB_OUTPUT"
+      - name: Compare upstream definitions without executing them
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
+        run: python3 scripts/upstream-compat.py live --tag "$SUWAYOMI_RELEASE"
 
+  check-and-trigger:
+    needs: compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # Required to send repository_dispatch.
+    steps:
       - name: Dispatch build for an unpublished upstream release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
+          SUWAYOMI_RELEASE: ${{ needs.compatibility.outputs.suwayomi_release }}
         run: |
           repo_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
           response=$(mktemp)

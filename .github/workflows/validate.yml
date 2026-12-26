@@ -1,0 +1,153 @@
+name: Validate native images
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        type: string
+        required: false
+      export_images:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FIXTURE_RELEASE: v2.4.2539
+  FIXTURE_JAR_SHA256: 83a797cfabc97a0b75e0bcc465f39675f167710e24ddda0d031051a15b8672d9
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned workflow linter
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 60 --output actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Run offline tests and static checks
+        run: sh scripts/check-ci.sh
+      - name: Check Dockerfile
+        run: docker buildx build --check .
+
+  native:
+    needs: offline
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - name: Verify native runner
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = "linux/$ARCH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Export the pinned lifecycle baseline from Git history
+        run: |
+          mkdir "$RUNNER_TEMP/lifecycle-baseline"
+          git archive b8e88e9e3da1dd7f196f745b169d437d44374688 |
+            tar -xf - -C "$RUNNER_TEMP/lifecycle-baseline"
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-flags: --debug=false
+      - name: Build the native lifecycle baseline
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/lifecycle-baseline
+          platforms: linux/${{ matrix.arch }}
+          tags: tachi-ci:baseline
+          load: true
+          build-args: SUWAYOMI_RELEASE=${{ inputs.release || env.FIXTURE_RELEASE }}
+          cache-from: type=gha,scope=baseline-${{ matrix.arch }}
+          cache-to: type=gha,scope=baseline-${{ matrix.arch }},mode=max,ignore-error=true
+      - name: Build the native candidate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          tags: tachi-ci:candidate
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.release || env.FIXTURE_RELEASE }}
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image.tar
+          provenance: false
+          sbom: false
+          build-args: SUWAYOMI_RELEASE=${{ inputs.release || env.FIXTURE_RELEASE }}
+          cache-from: type=gha,scope=candidate-${{ matrix.arch }}
+          cache-to: type=gha,scope=candidate-${{ matrix.arch }},mode=max,ignore-error=true
+      - name: Load the exact image archive and run lifecycle checks
+        id: loaded
+        run: |
+          archive=$(sha256sum "$RUNNER_TEMP/image.tar")
+          printf 'archive_digest=%s\n' "${archive%% *}" >> "$GITHUB_OUTPUT"
+          docker load --input "$RUNNER_TEMP/image.tar"
+          jar=/app/suwayomi-server/Suwayomi-Server.jar
+          baseline=$(docker run --rm --pull never --network none --entrypoint sha256sum tachi-ci:baseline "$jar")
+          candidate=$(docker run --rm --pull never --network none --entrypoint sha256sum tachi-ci:candidate "$jar")
+          test "$candidate" = "$baseline"
+          if [[ -z "$RELEASE" || "$RELEASE" == "$FIXTURE_RELEASE" ]]; then
+            test "${candidate%% *}" = "$FIXTURE_JAR_SHA256"
+          fi
+          printf 'jar_digest=sha256:%s\n' "${candidate%% *}" >> "$GITHUB_OUTPUT"
+          docker image inspect --format 'image_id={{.Id}}' tachi-ci:candidate >> "$GITHUB_OUTPUT"
+          sh scripts/test-native-image.sh lifecycle
+      - name: Check all mappings, PostgreSQL and external solvers
+        if: matrix.arch == 'amd64'
+        run: sh scripts/test-native-image.sh integrations
+      - name: Render through KCEF and verify shutdown, restart and offline reuse
+        run: node tests/test-webview.cjs tachi-ci:candidate
+      - name: Record the validated image
+        env:
+          ARCHIVE_DIGEST: ${{ steps.loaded.outputs.archive_digest }}
+          IMAGE_ID: ${{ steps.loaded.outputs.image_id }}
+          JAR_DIGEST: ${{ steps.loaded.outputs.jar_digest }}
+        run: |
+          printf '%s  %s\n' "$ARCHIVE_DIGEST" "$RUNNER_TEMP/image.tar" | sha256sum --check
+          python3 scripts/release-image.py record "$ARCH" "$RUNNER_TEMP/image.tar" "$IMAGE_ID" \
+            "${RELEASE:-$FIXTURE_RELEASE}" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$JAR_DIGEST"
+      - name: Upload only the validated image
+        if: inputs.export_images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validated-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/image.tar
+            ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run against two locally built linux/amd64 images of the same Suwayomi release.
+# Run on native Linux AMD64 or ARM64 against two local images of the same release.
 # Build the baseline from the Git ref preceding the changes under test.
 # Example: sh tests/test-container-lifecycle.sh tachi-docker:candidate tachi-docker:baseline
 set -eu
@@ -12,12 +12,22 @@ fi
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$*"; }
 
+[ "$(uname -s)" = Linux ] || fail 'native Linux is required'
+machine=$(uname -m)
+case "$machine" in
+    x86_64) platform=linux/amd64 ;;
+    aarch64) platform=linux/arm64 ;;
+    *) fail "unsupported host architecture: $machine" ;;
+esac
+daemon=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+[ "$daemon" = "$platform" ] || fail "Docker daemon is $daemon, expected native $platform"
+
 local_image() (
     image=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' -- "$1") ||
         fail "local image not available: $1"
     case "$image" in
-        'linux/amd64 '*) printf '%s\n' "${image#* }" ;;
-        *) fail "$1 is not a linux/amd64 image ($image)" ;;
+        "$platform "*) printf '%s\n' "${image#* }" ;;
+        *) fail "$1 is not a $platform image ($image)" ;;
     esac
 )
 candidate=$(local_image "$1")
@@ -30,6 +40,7 @@ label=io.tachi-docker.lifecycle=$prefix
 fresh=$prefix-fresh
 existing=$prefix-existing
 env_config=$prefix-env-config
+custom=$prefix-custom
 data=/config/.local/share/Tachidesk
 jar=/app/suwayomi-server/Suwayomi-Server.jar
 puid=12345
@@ -65,13 +76,22 @@ trap 'exit 1' HUP INT TERM
 docker volume create --label "$label" "$fresh" >/dev/null
 docker volume create --label "$label" "$existing" >/dev/null
 
+docker_run() {
+    # Do not inject proxy settings (potentially including credentials) from Docker's client config.
+    docker run --env HTTP_PROXY= --env http_proxy= --env HTTPS_PROXY= --env https_proxy= \
+        --env FTP_PROXY= --env ftp_proxy= --env ALL_PROXY= --env all_proxy= \
+        --env NO_PROXY='*' --env no_proxy='*' "$@"
+}
+
 start() {
     current=$prefix-$1
     volume=$2 image=$3
     shift 3
-    docker run --detach --pull=never --network none --name "$current" --label "$label" \
+    docker_run --detach --pull=never --network none --name "$current" --label "$label" \
         --mount "type=volume,source=$volume,target=/config" \
         --env "PUID=$puid" --env "PGID=$pgid" --env UMASK=027 --env "TZ=$zone" \
+        --env WEB_UI_ENABLED=false --env KCEF_ENABLED=false \
+        --env UPDATE_INTERVAL=0 --env 'EXTENSION_STORES=[]' \
         "$@" "$image" >/dev/null
 }
 
@@ -79,9 +99,9 @@ offline_volume() (
     # Only call with the service stopped. Use the same numeric owner as Java.
     mounted_volume=$1 entrypoint=$2
     shift 2
-    docker run --rm --pull=never --network none --label "$label" --no-healthcheck \
+    docker_run --rm --pull=never --network none --label "$label" --no-healthcheck \
         --mount "type=volume,source=$mounted_volume,target=/config" \
-        --user "$puid:$pgid" --entrypoint "$entrypoint" "$candidate" "$@"
+        --user "$puid:$pgid" --entrypoint "$entrypoint" "${offline_image:-$candidate}" "$@"
 )
 
 offline() { offline_volume "$existing" "$@"; }
@@ -148,6 +168,19 @@ assert_config_unchanged() {
     [ "$(snapshot_config "${1:-$existing}")" = "$config_snapshot" ] || fail 'persisted server.conf was rewritten'
 }
 
+assert_data_root() {
+    [ "$(docker exec "$current" cat /run/tachidesk/data-root)" = "$1" ] || fail 'unexpected runtime data root'
+}
+
+logged() { docker logs "$current" 2>&1 | grep -Fq "$1"; }
+
+await_config_rejection() {
+    await 'configuration rejection' logged 'Configuration preparation failed; Suwayomi was not started.'
+    logged "$1" || fail "expected initialization diagnostic: $1"
+    docker exec "$current" sh -ec '[ ! -e "$1" ] && [ ! -L "$1" ]' sh /run/tachidesk/data-root ||
+        fail 'failed initialization left a runtime data-root marker or could not be inspected'
+}
+
 check_db() (
     # SCRIPT reads the schema and data; IFEXISTS prevents silently creating a new DB.
     # Shell can print SQL errors without exiting nonzero, so also check its output.
@@ -166,6 +199,7 @@ check_db() (
 
 start fresh "$fresh" "$candidate"
 ready 127.0.0.1 4567
+assert_data_root "$data"
 candidate_version=$(service_version 127.0.0.1 4567)
 docker exec "$current" sh -ec '
     pid=$(s6-svstat -o pid /run/service/svc-tachidesk)
@@ -190,6 +224,7 @@ pass 'fresh default HTTP and Docker health, custom PUID/PGID, UMASK, TZ and grac
 start baseline "$existing" "$baseline"
 await 'baseline HTTP' has_http 127.0.0.1 4567
 baseline_version=$(service_version 127.0.0.1 4567)
+[ -n "$candidate_version" ] && [ -n "$baseline_version" ] || fail 'could not identify both Suwayomi releases'
 [ "$baseline_version" = "$candidate_version" ] ||
     fail "images must contain the same Suwayomi release ($candidate_version != $baseline_version)"
 docker stop --timeout "$stop_timeout" "$current" >/dev/null
@@ -200,7 +235,7 @@ case "$(state '{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}')" in
     'false false 137') printf 'NOTE: baseline stopped with exit 137\n' ;;
     *) fail 'unexpected baseline stop state' ;;
 esac
-check_db 'CREATE TABLE LIFECYCLE_PROBE (ID INT PRIMARY KEY, VALUE_TEXT VARCHAR NOT NULL);
+offline_image=$baseline check_db 'CREATE TABLE LIFECYCLE_PROBE (ID INT PRIMARY KEY, VALUE_TEXT VARCHAR NOT NULL);
           INSERT INTO LIFECYCLE_PROBE VALUES (1, '\''lifecycle-sentinel'\'');'
 
 original_ip=127.0.0.2
@@ -274,6 +309,40 @@ assert_config_unchanged
 check_db ''
 pass 'deterministic pre-main stop without Docker SIGKILL; H2 still reads cleanly'
 
+# A writable single-file bind mount cannot be replaced by rename, even for
+# root. Bind the existing volume's file back onto itself so both starts use
+# exactly the same on-disk config on the daemon host.
+retry_port=14570
+config_mount=$(docker volume inspect --format '{{.Mountpoint}}' "$existing")
+start blocked-write "$existing" "$candidate" --env "BIND_PORT=$retry_port" \
+    --mount "type=bind,source=$config_mount/${data#/config/}/server.conf,target=$data/server.conf"
+await_config_rejection 'Cannot atomically replace server.conf'
+stop_cleanly
+docker container rm "$current" >/dev/null
+assert_config_unchanged
+offline sh -ec '[ -z "$(find "$1" -maxdepth 1 -name ".server.conf-*.conf" -print)" ]' sh "$data" ||
+    fail 'failed atomic write left a staged configuration behind'
+start retry-write "$existing" "$candidate" --env "BIND_PORT=$retry_port"
+ready "$override_ip" "$retry_port"
+expect_refused "$override_ip" "$wildcard_port"
+normal_stop
+check_db ''
+pass 'blocked atomic replacement preserved server.conf, cleaned its staging file and recovered on retry'
+
+xdg=/config/custom-data
+docker volume create --label "$label" "$custom" >/dev/null
+start custom-root "$custom" "$candidate" --env "XDG_DATA_HOME=$xdg"
+ready "$override_ip" 4567
+assert_data_root "$xdg/Tachidesk"
+normal_stop
+start saved-root "$custom" "$candidate"
+ready "$override_ip" 4567
+assert_data_root "$xdg/Tachidesk"
+docker exec "$current" sh -ec '[ -f "$1/database.mv.db" ] && [ ! -e "$2" ]' sh "$xdg/Tachidesk" "$data" ||
+    fail 'restart did not use the persisted custom data directory exclusively'
+normal_stop
+pass 'custom XDG data root is reused after removing XDG_DATA_HOME'
+
 # Keep synthetic credential files and authenticated requests off the command
 # line. The fixture volume is independent of the fresh and upgrade tests.
 secret_lane=true
@@ -281,7 +350,9 @@ secret_dir=/config/.lifecycle-secrets
 auth_user=lifecycle-fixture
 auth_url=http://127.0.0.1:4567$about
 docker volume create --label "$label" "$env_config" >/dev/null
-docker run --rm --interactive --pull=never --network none --label "$label" --no-healthcheck \
+# Expand the arguments and password in the container shell, not on the host.
+# shellcheck disable=SC2016
+docker_run --rm --interactive --pull=never --network none --label "$label" --no-healthcheck \
     --mount "type=volume,source=$env_config,target=/config" \
     --user 0:0 --entrypoint sh "$candidate" -ec '
         umask 077
@@ -358,16 +429,11 @@ normal_stop
 assert_config_unchanged "$env_config"
 pass 'LinuxServer FILE__AUTH_PASSWORD persists; service env preserves embedded newlines, CRLF, direct and missing values'
 
-logged() { docker logs "$current" 2>&1 | grep -Fq "$1"; }
-
 reject_config() {
     lane=$1 diagnostic=$2
     shift 2
     start "$lane" "$env_config" "$candidate" "$@"
-    await 'configuration rejection' logged 'Configuration preparation failed; Suwayomi was not started.'
-    logged "$diagnostic" || fail "expected initialization diagnostic: $diagnostic"
-    docker exec "$current" sh -ec '[ ! -e "$1" ] && [ ! -L "$1" ]' sh /run/tachidesk/data-root ||
-        fail 'failed initialization left a runtime data-root marker or could not be inspected'
+    await_config_rejection "$diagnostic"
     stop_cleanly
     assert_config_unchanged "$env_config"
 }

@@ -6,9 +6,7 @@ services:
       args:
         SUWAYOMI_RELEASE: ${SUWAYOMI_RELEASE:-latest}
     ports:
-      - 3001:4567
+      - "127.0.0.1:3001:4567"
     environment:
       PUID: 1000
       PGID: 1000
-    security_opt:
-      - apparmor:unconfined

@@ -23,6 +23,10 @@ body { background: #469; color: white; animation: paint 1s infinite alternate; }
 const app = { id: null, name: '', volume: null, network: null };
 const label = `io.tachi-docker.webview-test=${run}`;
 const runAsync = promisify(execFile);
+// No container should receive credentials from Docker's proxy configuration.
+const noProxyEnv = ['HTTP_PROXY', 'HTTPS_PROXY', 'FTP_PROXY', 'ALL_PROXY', 'NO_PROXY']
+    .flatMap((name) => [name, name.toLowerCase()])
+    .flatMap((name) => ['--env', `${name}=${name.toUpperCase() === 'NO_PROXY' ? '*' : ''}`]);
 
 function docker(...args) {
     const result = spawnSync('docker', args, { encoding: 'utf8', timeout: 30000 });
@@ -55,6 +59,13 @@ function cleanup() {
     if (app.volume) docker('volume', 'rm', app.volume);
     if (app.network) docker('network', 'rm', app.network);
     app.volume = app.network = null;
+}
+
+function createInternalNetwork(lane) {
+    // Docker prints the network ID, but container inspect indexes by name.
+    const name = `${run}-${lane}`;
+    docker('network', 'create', '--internal', '--label', label, name);
+    app.network = name;
 }
 
 async function awaitProbe(description, timeout, probe) {
@@ -104,7 +115,7 @@ async function start(image, lane) {
     const kcef = lane === 'disabled' ? ['--env', 'KCEF_ENABLED=false'] : [];
     app.volume ??= docker('volume', 'create', '--label', label, name);
     app.id = docker('container', 'create', '--pull=never', '--name', name, '--label', label,
-        ...network,
+        ...network, ...noProxyEnv,
         '--mount', `type=volume,source=${app.volume},target=/config`,
         '--env', `PUID=${uid}`, '--env', `PGID=${gid}`, '--env', 'DATABASE_TYPE=H2',
         '--env', 'WEB_UI_ENABLED=false', '--env', 'UPDATE_INTERVAL=0', '--env', 'EXTENSION_STORES=[]',
@@ -306,6 +317,9 @@ async function main() {
     assert(process.argv.length === 3, 'Usage: node tests/test-webview.cjs IMAGE');
     assert(process.platform === 'linux' && Number(process.versions.node.split('.')[0]) >= 22,
         'Native Linux and Node.js 22+ are required');
+    assert(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
+        !process.env.NODE_OPTIONS?.includes('--use-env-proxy'),
+        'Run without Node.js environment proxy support: fixture HTTP and WebSocket traffic must stay local');
     assert(arch, `unsupported host architecture: ${process.arch}`);
     assert.equal(docker('version', '--format', '{{.Server.Os}}/{{.Server.Arch}}'), `linux/${arch}`,
         'Docker daemon architecture does not match the test host');
@@ -313,6 +327,7 @@ async function main() {
         '--', process.argv[2]).split(' ');
     assert.equal(platform, `linux/${arch}`, 'WebView validation requires a native image, not emulation');
 
+    createInternalNetwork('disabled');
     await start(image, 'disabled');
     checkProcesses(false);
     checkNoDownload();
@@ -338,9 +353,7 @@ async function main() {
     console.log('PASS: active WebView shuts down cleanly; H2 and downloaded CEF persist across restart');
 
     removeContainer();
-    const offline = `${run}-offline`;
-    docker('network', 'create', '--internal', '--label', label, offline);
-    app.network = offline;
+    createInternalNetwork('offline');
     await checkReuse(await start(image, 'offline'), category, installation);
     console.log('PASS: a replacement container renders without egress using the same persistent H2 and CEF files');
 }

@@ -30,6 +30,10 @@ TIMEOUT = 37  # Seconds in Suwayomi, milliseconds on the wire.
 SESSION = "cp4-fixture-session"
 TTL = 23
 COOKIE = "cf_clearance=local-fixture"
+WIRE_FIELDS = ("cmd", "url", "maxTimeout", "session", "session_ttl_minutes", "returnOnlyCookies")
+NO_PROXY_ENV = tuple(part for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
+                     for key in (name, name.lower())
+                     for part in ("--env", f"{key}={'*' if name == 'NO_PROXY' else ''}"))
 
 
 def store_path(lane):
@@ -90,7 +94,8 @@ class Fixture(BaseHTTPRequestHandler):
             # ordinary local page and does not encounter a challenge.
             status, body, media = 503, b"Synthetic response", "text/plain"
             headers = (("Server", "cloudflare"), ("cf-mitigated", "challenge"))
-        record(kind="origin", lane=lane, peer=peer, status=status, cookie=cookie,
+        fixture_cookie = COOKIE if COOKIE in cookie.split("; ") else "<unexpected>" if cookie else ""
+        record(kind="origin", lane=lane, peer=peer, status=status, cookie=fixture_cookie,
                user_agent=self.headers.get("User-Agent"))
         self.reply(status, body, media, headers)
 
@@ -98,15 +103,19 @@ class Fixture(BaseHTTPRequestHandler):
         lane = next((lane for lane in LANES if self.path == f"/{lane}/v1"), None)
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         body = json.loads(raw)
-        record(kind="call", lane=lane, path=self.path, host=self.headers.get("Host"),
-               peer=self.client_address[0], body=body)
         # No generic proxy: neither a caller-provided upstream nor a target
         # outside this exact fixture lane can be sent to a solver.
         if (self.server.server_port != 18864 or lane not in (*SOLVERS, "fallback")
                 or body.get("cmd") != "request.get" or body.get("url") != store_url(lane)
                 or body.get("proxy") is not None):
+            record(kind="rejected-call", lane=lane)
             self.reply(400, b"Not an allowed fixture request")
             return
+        wire = {key: body.get(key) for key in WIRE_FIELDS}
+        if wire["session"] != SESSION:
+            wire["session"] = "<unexpected>"
+        record(kind="call", lane=lane, path=self.path, host=self.headers.get("Host"),
+               peer=self.client_address[0], body=wire)
         if lane == "fallback":
             # Protocol control: Chromium wraps the real browser response in
             # HTML, but addExtensionStore needs a raw JSON store body.
@@ -180,8 +189,9 @@ class Sandbox:
 
     def new_container(self, lane, image, *options, command=()):
         name = f"{self.prefix}-{lane}"
+        # Override any proxies injected from the Docker client configuration.
         container = docker("container", "create", "--pull=never", "--network", self.network,
-                           "--label", self.label, "--name", name, *options, image,
+                           "--label", self.label, "--name", name, *NO_PROXY_ENV, *options, image,
                            *command).stdout.strip()
         self.containers[container] = lane
         return container
@@ -219,6 +229,9 @@ class Sandbox:
         self.volumes.append(volume)
         env = {
             "WEB_UI_ENABLED": "false",
+            "KCEF_ENABLED": "false",
+            "UPDATE_INTERVAL": "0",
+            "EXTENSION_STORES": "[]",
             "FLARESOLVERR_ENABLED": "false" if lane == "disabled" else "true",
             "FLARESOLVERR_URL": f"http://{RECORDER}/{lane}/",
             "FLARESOLVERR_TIMEOUT": str(TIMEOUT),
@@ -280,6 +293,8 @@ def mutate(app, lane):
 
 def verify(fixture, app_ip, solver_ip, lane, result):
     events = [json.loads(line) for line in docker("logs", fixture).stdout.splitlines()]
+    require(not any(event["kind"] == "rejected-call" for event in events),
+            "the recorder refused an unexpected solver request")
     origin = [event for event in events if event["kind"] == "origin" and event["lane"] == lane]
     calls = [event for event in events if event["kind"] == "call"
              and (event["lane"] == lane or event["body"].get("url") == store_url(lane))]

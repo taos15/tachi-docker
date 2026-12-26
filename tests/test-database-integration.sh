@@ -32,7 +32,10 @@ cleanup() {
     trap - EXIT HUP INT TERM
     ids=$(docker container ls -aq --filter "label=$label" 2>/dev/null) || ids=
     if [ "$rc" -ne 0 ]; then
-        for id in $ids; do docker logs --tail 35 "$id" >&2 || :; done
+        # Both the database and application handled the synthetic password.
+        for id in $ids; do
+            docker container inspect --format '{{.Name}}: {{.State.Status}} (exit {{.State.ExitCode}}, OOM={{.State.OOMKilled}})' "$id" >&2 || :
+        done
     fi
     for id in $ids; do docker container rm -f "$id" >/dev/null 2>&1 || rc=1; done
     vols=$(docker volume ls -q --filter "label=$label" 2>/dev/null) || vols=
@@ -50,13 +53,19 @@ umask 077
 hex=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 pw=$(printf 'cp4&$/\\"\047%%-%s' "$hex")
 printf '%s' "$pw" > "$work/db-password"
-export DATABASE_PASSWORD="$pw"
+
+docker_run() {
+    # The fixtures do not need Docker's configured client proxies or their credentials.
+    docker run --env HTTP_PROXY= --env http_proxy= --env HTTPS_PROXY= --env https_proxy= \
+        --env FTP_PROXY= --env ftp_proxy= --env ALL_PROXY= --env all_proxy= \
+        --env NO_PROXY='*' --env no_proxy='*' "$@"
+}
 
 docker network create --internal --label "$label" "$net" >/dev/null
 for volume in pgdata pooled direct; do
     docker volume create --label "$label" "$run-$volume" >/dev/null
 done
-docker run --detach --pull=never --name "$pg" --label "$label" --network "$net" \
+docker_run --detach --pull=never --name "$pg" --label "$label" --network "$net" \
     --network-alias postgres \
     --mount "type=volume,source=$run-pgdata,target=/var/lib/postgresql/data" \
     --mount "type=bind,source=$work/db-password,target=/run/secrets/db-password,readonly" \
@@ -106,9 +115,10 @@ start_app() { # VOLUME SCHEMA POOL [docker options]
     volume=$1 schema=$2 pool=$3
     shift 3
     app=$run-$volume
-    docker run --detach --pull=never --name "$app" --label "$label" --network "$net" \
+    docker_run --detach --pull=never --name "$app" --label "$label" --network "$net" \
         --mount "type=volume,source=$run-$volume,target=/config" \
-        -e PUID="$puid" -e PGID="$pgid" -e WEB_UI_ENABLED=false \
+        -e PUID="$puid" -e PGID="$pgid" -e WEB_UI_ENABLED=false -e KCEF_ENABLED=false \
+        -e UPDATE_INTERVAL=0 -e 'EXTENSION_STORES=[]' \
         -e DATABASE_TYPE=POSTGRESQL -e DATABASE_URL=postgresql://postgres:5432/tachi \
         -e DATABASE_USERNAME=tachi -e "DATABASE_SCHEMA=$schema" \
         -e "USE_HIKARI_CONNECTION_POOL=$pool" -e HIKARI_MAX_POOL_SIZE=3 "$@" "$image" >/dev/null
@@ -184,7 +194,7 @@ await_category pooled-fixture
 stop_app
 pass 'clean shutdown released database sessions; restarting with PostgreSQL down recovered and retained the category'
 
-start_app direct unpooled false -e DATABASE_PASSWORD
+DATABASE_PASSWORD="$pw" start_app direct unpooled false -e DATABASE_PASSWORD
 create_category direct-fixture
 [ "$(sql "select count(*) from unpooled.category where name='direct-fixture'")" = 1 ] || fail 'missing unpooled-schema row'
 [ "$(sql "select count(*) from pooled.category where name='pooled-fixture'")" = 1 ] || fail 'original schema did not persist'

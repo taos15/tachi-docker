@@ -52,22 +52,25 @@ This publishes nothing. A successful build does not show that either image runs 
 
 2. Confirm `linux/amd64` and `linux/arm64` are listed. Update the release name and the **top-level index digest** together, not a platform or attestation digest.
 3. Read the LinuxServer changes, and for a new Ubuntu release its release notes ([26.04](https://documentation.ubuntu.com/release-notes/26.04/)). Check package names on both platforms, s6 services, `FILE__` handling and the tools the scripts use (`curl`, `netstat`, `s6-svstat`, `flock`, `findmnt`, `pgrep`).
-4. Build both platforms, then run the [lifecycle test](#lifecycle-test) and the [WebView test](#webview-test), and check image decoding and encoding.
+4. Build both platforms, then run the [lifecycle test](#lifecycle-test) and the [WebView test](#webview-test), and check image decoding and encoding. [CI](#ci) runs both tests natively on each platform.
 
 Keep the full `openjdk-25-jre`: CEF startup loads `libjawt.so`, which the headless package does not provide. Keep `xvfb` and the browser libraries and fonts. The image deliberately contains no browser; Suwayomi [downloads it](webview.md#browser-download).
 
 ## Tests
 
+Run the offline checks from the repository root:
+
 ```sh
-sh tests/test-suwayomi-release.sh  # needs python3, jq, 7z, sha256sum
-sh tests/test-promote-latest.sh    # needs jq
+sh scripts/check-ci.sh
 ```
 
-These offline tests cover release selection, download validation and `latest` promotion. CI runs both before building; a failure blocks publication.
+They need ShellCheck, actionlint (CI uses 1.7.12), Docker Compose, Python 3, Node.js, `jq`, `7z` and `sha256sum`. They run static checks, validate the Compose files, and test release selection, download validation, `latest` promotion, [upstream drift](#upstream-compatibility) detection and the publication archives against local test data. They start no containers.
+
+The lifecycle, WebView, database and solver tests below run containers and need Docker on Linux. Run the lifecycle and WebView tests natively, not under emulation.
 
 ### Configuration test
 
-CI does not run this test. Run it after changing [`Configure.java`](../root/app/suwayomi-server/Configure.java) or [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), or when changing the Suwayomi release. It needs Python 3, a JDK that can run Java source files (such as 21 or 25) and a Suwayomi JAR, which you can copy from a built image:
+[CI](#ci) runs this test on AMD64 with Java 25. Run it locally after changing [`Configure.java`](../root/app/suwayomi-server/Configure.java) or [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), or when changing the Suwayomi release. It needs Python 3, a JDK that can run Java source files (such as 21 or 25) and a Suwayomi JAR, which you can copy from a built image:
 
 ```sh
 id=$(docker create tachi-docker:local) &&
@@ -83,24 +86,24 @@ Add `--java /path/to/java` to choose a JDK. The image runs Java 25, so a pass on
 
 ### Lifecycle test
 
-CI does not run this test. Run it before merging changes to startup, configuration, storage, permissions, networking or shutdown. It needs Linux and Docker, and compares your working tree with a baseline from a Git ref before your change. Build both with the same Suwayomi release:
+[CI](#ci) runs this test on AMD64 and ARM64. Run it locally after changing startup, configuration, storage, permissions, networking or shutdown. It compares your working tree with a baseline image built from an earlier commit. Both images must contain the same Suwayomi release. CI's baseline is the Alpine-based commit below, so the test also covers data carried over to Ubuntu:
 
 ```sh
-BASELINE_REF=REPLACE_WITH_PRE_CHANGE_REF
+BASELINE_REF=b8e88e9e3da1dd7f196f745b169d437d44374688
 
 git archive "$BASELINE_REF" |
-  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:baseline - &&
-  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:candidate . &&
-  sh tests/test-container-lifecycle.sh tachi-docker:candidate tachi-docker:baseline
+  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-ci:baseline - &&
+  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-ci:candidate . &&
+  sh scripts/test-native-image.sh lifecycle
 ```
 
-Using disposable, network-isolated `linux/amd64` containers, it checks that existing H2 data survives, `BIND_IP` and `BIND_PORT` values persist after the variables are removed, health and process identity are correct, and the new image stops without being force-killed.
+[The test](../tests/test-container-lifecycle.sh) uses disposable, network-isolated containers on the host's architecture (AMD64 or ARM64). It checks that existing H2 data survives, saved bind settings and a custom data directory persist, a failed configuration write leaves `server.conf` intact, secrets are read, health and process identity are correct, and the new image stops without being force-killed.
 
-It does not cover ARM64 runtime behavior, published ports or alternative data locations (`XDG_DATA_HOME`, flat layouts, conflicts and symlinks).
+It does not cover published ports, flat data layouts, conflicting data directories or symlinks.
 
 ### WebView test
 
-Publication CI does not run this test; the manual ARM64 workflow below does. Run it after changing the base image, browser libraries, Xvfb, service startup or shutdown, or the packaged Suwayomi release. It needs Node.js 22 or newer and Docker on native Linux (not emulation), with outbound access to [download the browser](webview.md#browser-download).
+[CI](#ci) runs this test on AMD64 and ARM64. Run it locally after changing the base image, browser libraries, Xvfb, service startup or shutdown, or the packaged Suwayomi release. It needs Node.js 22 or newer without environment proxy support, and outbound access: every run [downloads the browser](webview.md#browser-download) from upstream, so results depend on those services.
 
 ```sh
 docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:local .
@@ -109,25 +112,70 @@ node tests/test-webview.cjs tachi-docker:local
 
 [The test](../tests/test-webview.cjs) uses disposable containers and volumes. It checks that disabled WebView downloads and starts no browser, then downloads CEF, renders a local page, stops during an active WebView, and reuses the installation and H2 data after a restart and in a replacement container without outbound access. It does not cover enabling WebView on a running server, a CEF version change, redirected or separately mounted profiles, or external sites.
 
-For `linux/arm64`, the [Native ARM64 WebView validation](../.github/workflows/kcef-arm64.yml) workflow builds and runs the same test on a GitHub-hosted ARM64 runner. It is manual, has read-only repository permission and publishes nothing. GitHub requires the workflow file on the default branch before you can [run it](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow):
-
-```sh
-gh workflow run kcef-arm64.yml --ref REPLACE_WITH_BRANCH
-```
-
 ### Database and solver integration tests
 
-Run these after changing database or solver configuration, startup or the packaged Suwayomi release. They start disposable Docker containers; they do not use your deployment or its data. Build `tachi-docker:local` first, and fetch the test images:
+Run these after changing database or solver configuration, startup or the packaged Suwayomi release:
 
 ```sh
-docker pull postgres:17.12-alpine
-docker pull ghcr.io/flaresolverr/flaresolverr:v3.5.2
-docker pull ghcr.io/thephaseless/byparr:3.1.1
-sh tests/test-database-integration.sh tachi-docker:local
-python3 tests/test-solver-integration.py tachi-docker:local
+docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-ci:candidate . &&
+  sh scripts/test-native-image.sh integrations
 ```
 
-Use the [lifecycle test](#lifecycle-test) for the default H2 database. Run the PostgreSQL test as a non-root user on Linux with `jq`; it checks database-backed application operations, including after a restart and an outage. The solver test needs Python 3 and uses a local HTTP fixture rather than a third-party site. See [Compose deployments](compose.md) for deployment examples.
+Run it as a non-root user with `jq` and Python 3. It runs the [configuration test](#configuration-test) inside an isolated Java 25 container, then the PostgreSQL and solver tests in disposable containers that do not touch your deployment or its data. The PostgreSQL test checks database-backed application operations, including after a restart and an outage. The solver test uses a local HTTP fixture instead of a third-party site.
+
+The script pulls digest-pinned PostgreSQL, FlareSolverr and Byparr images and points their local version tags at them. See [Compose deployments](compose.md) for deployment examples.
+
+## CI
+
+[Regression validation](../.github/workflows/regression.yml) runs on pull requests and on demand. It has read-only repository permission and publishes nothing. To run it manually, the workflow file must be on the default branch ([GitHub requirement](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)):
+
+```sh
+gh workflow run regression.yml --ref REPLACE_WITH_BRANCH
+```
+
+It calls [Validate native images](../.github/workflows/validate.yml), which publication also uses:
+
+| Job | Checks |
+|---|---|
+| Offline | `scripts/check-ci.sh` and `docker buildx build --check .` |
+| Native AMD64 | Builds the baseline and candidate; runs the lifecycle, configuration, PostgreSQL, solver and WebView tests |
+| Native ARM64 | Builds the baseline and candidate; runs the lifecycle and WebView tests |
+
+The offline tests use local test data. The native jobs download the Suwayomi JAR, Ubuntu packages, test images and CEF, so upstream outages can fail them. CEF is downloaded live on every run.
+
+Regression runs package `v2.4.2539` and check the JAR against a fixed SHA-256. Publication runs validate the release they are about to publish. The baseline and candidate must contain an identical JAR. To move the regression release, change `FIXTURE_RELEASE` and `FIXTURE_JAR_SHA256` together in `validate.yml`.
+
+Keep the [pinned lifecycle baseline commit](#lifecycle-test) reachable in Git history. If you squash or rebase the modernization commits, update the baseline reference in the workflow and the example before relying on CI.
+
+## Upstream compatibility
+
+[`upstream-compat.py`](../scripts/upstream-compat.py) compares upstream's environment variables, startup mappings, secret files, configuration reference and runtime requirements with [`environment.tsv`](../root/app/suwayomi-server/environment.tsv) and a [reviewed baseline](../tests/fixtures/upstream-compat.json). It reads upstream files as data and does not execute them.
+
+```sh
+# Offline: check the reviewed baseline against environment.tsv
+python3 scripts/upstream-compat.py check tests/fixtures/upstream-compat.json
+
+# Network: inspect current upstream sources for an exact preview release
+tag=$(sh scripts/suwayomi-release.sh resolve) &&
+  python3 scripts/upstream-compat.py live --tag "$tag" --output /tmp/upstream-observed.json
+```
+
+`live` reads the current default branch of [Suwayomi-Server-docker](https://github.com/Suwayomi/Suwayomi-Server-docker) and the JAR of the tag you give; the two are not a paired release. It needs `curl`, `jq`, `7z` and `sha256sum` to fetch them. `--output` must name a file that does not exist. The detector recognizes upstream's known source formats; it does not evaluate shell conditions or resolve HOCON substitutions.
+
+| Exit | Meaning |
+|---|---|
+| `0` | No actionable differences; `INFO` lines may remain |
+| `1` | Actionable drift, listed as `DRIFT` lines |
+| `2` | A source could not be read or parsed, or a tool failed |
+
+The [release checker](#publication) runs `live` for the latest release and dispatches no build on exit `1` or `2`. Other publication triggers do not run this comparison.
+
+To handle drift:
+
+1. Run `live` with `--output`, and review each difference against the upstream sources at the printed commit and tag.
+2. Update the implementation and [environment reference](environment.md) as needed, and run the affected tests.
+3. Copy the reviewed output over `tests/fixtures/upstream-compat.json` and review its diff. Do not accept a new baseline only to clear the failure.
+4. Run `sh scripts/check-ci.sh` and the offline `check` command.
 
 ## Publication
 
@@ -141,16 +189,20 @@ Use the [lifecycle test](#lifecycle-test) for the default H2 database. Run the P
 | `Upstream-release` dispatch | Release in the event payload |
 | Manual run | `suwayomi_release` input, default `latest` |
 
-`Upstream Release Checker` runs at 00:00 and 12:00 UTC, or manually, and dispatches a build if the latest upstream release has no GitHub release here.
+`Upstream Release Checker` runs at 00:00 and 12:00 UTC, or manually. It first runs the [compatibility check](#upstream-compatibility), then dispatches a build if the latest upstream release has no GitHub release here.
 
 A publication run:
 
-1. Runs both offline tests.
-2. Pushes a two-platform `ghcr.io/taos15/tachi-docker:<release>` image.
-3. Promotes that build's digest to `:latest` only if the release is still upstream latest.
-4. Creates a GitHub release if the tag has none. It is marked latest only if step 3 promoted the image **and** upstream still reports that release as latest. Existing releases are not updated.
+1. Resolves an exact Suwayomi release.
+2. Runs [validation](#ci) for it, and saves each platform's tested image archive with a record of the release, commit, run, attempt, image and JAR. The archive is checked before and after the tests.
+3. Verifies both archives and that they contain the same JAR, assembles them without rebuilding, and pushes `ghcr.io/taos15/tachi-docker:<release>`.
+4. Promotes that image's digest to `:latest` only if the release is still upstream latest.
+5. Creates a GitHub release if the tag has none. It is marked latest only if step 4 promoted the image **and** upstream still reports that release as latest. Existing releases are not updated.
 
-When changing workflows or scripts, preserve these guards: the `tachi-image-publication` lock, the upstream rechecks, promotion by digest and failure on lookup errors.
+> [!IMPORTANT]
+> If a validation job or the `publish` job fails, use **Re-run all jobs** or start a new run, not **Re-run failed jobs**. Publication accepts only archives from the current attempt, and re-running failed jobs does not rebuild a platform that passed. A new run or a full re-run resolves a `latest` request again, so it may select a newer release.
+
+When changing workflows or scripts, preserve these guards: publishing only validated archives, the `tachi-image-publication` lock, the upstream rechecks, promotion by digest and failure on lookup errors.
 
 The guards have limits:
 

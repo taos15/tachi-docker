@@ -24,31 +24,31 @@ concurrency:
   group: tachi-image-publication
   queue: max
 
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
-      packages: write
     outputs:
       suwayomi_release: ${{ steps.resolve.outputs.suwayomi_release }}
-      promoted_latest: ${{ steps.promote.outputs.promoted_latest }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Test Suwayomi release resolver
-        run: sh tests/test-suwayomi-release.sh
-      - name: Test latest image promotion
-        run: sh tests/test-promote-latest.sh
       - name: Resolve Suwayomi release
         id: resolve
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_RELEASE: ${{ github.event.client_payload.suwayomi_release }}
@@ -66,69 +66,91 @@ jobs:
           esac
           release=$(sh scripts/suwayomi-release.sh resolve "$request")
           printf 'suwayomi_release=%s\n' "$release" >> "$GITHUB_OUTPUT"
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+
+  validate:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yml
+    with:
+      release: ${{ needs.resolve.outputs.suwayomi_release }}
+      export_images: true
+
+  publish:
+    needs: [resolve, validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      promoted_latest: ${{ steps.promote.outputs.promoted_latest }}
+    env:
+      RELEASE: ${{ needs.resolve.outputs.suwayomi_release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: type=raw,value=${{ steps.resolve.outputs.suwayomi_release }}
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+          persist-credentials: false
+      - name: Download the validated AMD64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push multi-architecture image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+          # Do not mix attempts. Use Re-run all jobs if validation or publication fails.
+          name: validated-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validated/amd64
+      - name: Download the validated ARM64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          outputs: type=image,push=true
-          build-args: SUWAYOMI_RELEASE=${{ steps.resolve.outputs.suwayomi_release }}
-      - name: Inspect image
-        shell: bash
-        env:
-          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
+          name: validated-arm64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validated/arm64
+      - name: Verify both native images and assemble their immutable index
+        id: index
         run: |
-          docker buildx imagetools inspect "$REGISTRY/${IMAGE_NAME,,}:$SUWAYOMI_RELEASE"
-      - name: Promote image to latest if eligible
+          digest=$(python3 scripts/release-image.py merge "$RUNNER_TEMP/validated" "$RELEASE" \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_TEMP/release-oci")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Publish the verified index and promote it if current
         id: promote
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.index.outputs.digest }}
         run: |
-          promoted=$(sh scripts/promote-latest.sh "$SUWAYOMI_RELEASE" "$REGISTRY/${IMAGE_NAME,,}" "$IMAGE_DIGEST")
+          image="$REGISTRY/${IMAGE_NAME,,}"
+          # Keep credentials in a private, short-lived config usable by both
+          # Skopeo and Buildx, independent of runner credential helpers.
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          umask 077
+          jq -n --arg registry "$REGISTRY" --arg actor "$GITHUB_ACTOR" \
+            '{auths:{($registry):{auth:(($actor + ":" + env.GH_TOKEN) | @base64)}}}' > "$DOCKER_CONFIG/config.json"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$DOCKER_CONFIG/config.json,target=/auth.json,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/release-oci,target=/oci,readonly" \
+            quay.io/skopeo/stable:v1.21.0@sha256:a585e4a3b8a045baa87c7f1b2f940d6d299ebede85ab3f2419d52d2264eefc93 \
+            copy --all --preserve-digests --dest-authfile /auth.json "oci:/oci:release" "docker://$image:$RELEASE"
+          published=$(docker buildx imagetools inspect --raw "$image:$RELEASE" | sha256sum)
+          test "sha256:${published%% *}" = "$IMAGE_DIGEST"
+          promoted=$(sh scripts/promote-latest.sh "$RELEASE" "$image" "$IMAGE_DIGEST")
           printf 'promoted_latest=%s\n' "$promoted" >> "$GITHUB_OUTPUT"
 
   create-release:
-    runs-on: ubuntu-latest
-    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [resolve, publish]
     permissions:
       contents: write
     steps:
       - name: Checkout
-        if: needs.build.outputs.promoted_latest == 'true'
+        if: needs.publish.outputs.promoted_latest == 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Create GitHub release if absent
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SUWAYOMI_RELEASE: ${{ needs.build.outputs.suwayomi_release }}
-          PROMOTED_LATEST: ${{ needs.build.outputs.promoted_latest }}
+          SUWAYOMI_RELEASE: ${{ needs.resolve.outputs.suwayomi_release }}
+          PROMOTED_LATEST: ${{ needs.publish.outputs.promoted_latest }}
         run: |
           releases_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases"
           encoded_tag=$(jq -nr --arg tag "$SUWAYOMI_RELEASE" '$tag | @uri')

@@ -20,7 +20,7 @@ docker compose -f devCompose.yml ps      # wait for "healthy"
 docker compose -f devCompose.yml logs
 ```
 
-Open <http://localhost:3001>. The port is published on all host interfaces, so use this setup only on a trusted network. Then clean up:
+Open <http://localhost:3001>. The port is published on `127.0.0.1` only; read [Network access](docs/storage-and-lifecycle.md#network-access) before you change that. Then clean up:
 
 ```sh
 docker compose -f devCompose.yml down --volumes
@@ -31,13 +31,16 @@ docker compose -f devCompose.yml down --volumes
 
 ## Verify your change
 
+Run the [offline checks](docs/build.md#tests) for any change. Pull requests also run [CI](docs/build.md#ci).
+
 | You changed | Run or read |
 |---|---|
-| Release selection or promotion | [Offline tests](docs/build.md#tests) |
+| Release selection or promotion | [Offline checks](docs/build.md#tests) |
+| Environment mappings or configuration handling | [Configuration test](docs/build.md#configuration-test), [upstream compatibility](docs/build.md#upstream-compatibility) |
 | `Dockerfile` or base image | [Platform builds](docs/build.md#build-for-both-platforms), [base updates](docs/build.md#update-the-base-image) |
 | Startup, storage, permissions, networking or shutdown | [Lifecycle test](docs/build.md#lifecycle-test) |
 | WebView, Xvfb or browser libraries | [WebView test](docs/build.md#webview-test) |
 | Database or solver configuration | [Database and solver integration tests](docs/build.md#database-and-solver-integration-tests) |
-| Workflows | [Publication guards](docs/build.md#publication) |
+| Workflows | [CI](docs/build.md#ci), [publication guards](docs/build.md#publication) |
 
 Server and WebUI development happens upstream, in [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) and [Suwayomi-WebUI](https://github.com/Suwayomi/Suwayomi-WebUI).
