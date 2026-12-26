@@ -31,7 +31,7 @@ docker compose -f devCompose.yml down --volumes
 
 ## Verify your change
 
-Run the [offline checks](docs/build.md#tests) for any change. Pull requests also run [CI](docs/build.md#ci).
+Run the [offline checks](docs/build.md#tests) for any change. Open a pull request and wait for [CI](docs/build.md#ci) before merging.
 
 | You changed | Run or read |
 |---|---|

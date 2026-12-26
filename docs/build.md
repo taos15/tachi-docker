@@ -54,6 +54,8 @@ This publishes nothing. A successful build does not show that either image runs 
 3. Read the LinuxServer changes, and for a new Ubuntu release its release notes ([26.04](https://documentation.ubuntu.com/release-notes/26.04/)). Check package names on both platforms, s6 services, `FILE__` handling and the tools the scripts use (`curl`, `netstat`, `s6-svstat`, `flock`, `findmnt`, `pgrep`).
 4. Build both platforms, then run the [lifecycle test](#lifecycle-test) and the [WebView test](#webview-test), and check image decoding and encoding. [CI](#ci) runs both tests natively on each platform.
 
+Security updates reach an image only through a rebuild. Ubuntu packages come from repositories that change over time, the base digest changes only when you edit `LSIO_BASE`, and nothing rebuilds a published release on a schedule. Rebuild locally with `--no-cache`; publishing a rebuild is a [manual run](#publication).
+
 Keep the full `openjdk-25-jre`: CEF startup loads `libjawt.so`, which the headless package does not provide. Keep `xvfb` and the browser libraries and fonts. The image deliberately contains no browser; Suwayomi [downloads it](webview.md#browser-download).
 
 ## Tests
@@ -70,14 +72,21 @@ The lifecycle, WebView, database and solver tests below run containers and need 
 
 ### Configuration test
 
-[CI](#ci) runs this test on AMD64 with Java 25. Run it locally after changing [`Configure.java`](../root/app/suwayomi-server/Configure.java) or [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), or when changing the Suwayomi release. It needs Python 3, a JDK that can run Java source files (such as 21 or 25) and a Suwayomi JAR, which you can copy from a built image:
+[CI](#ci) runs this test on AMD64 with Java 25. Run it locally after changing [`Configure.java`](../root/app/suwayomi-server/Configure.java) or [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), or when changing the Suwayomi release. It needs Python 3, a JDK that can run Java source files (such as 21 or 25) and a Suwayomi JAR, which you can copy from a built image.
+
+> [!CAUTION]
+> This command runs classes from the JAR on your host, so use only a JAR you trust. To check a preview release in an isolated container, use the [integration tests](#database-and-solver-integration-tests).
 
 ```sh
-id=$(docker create tachi-docker:local) &&
-  docker cp "$id:/app/suwayomi-server/Suwayomi-Server.jar" /tmp/Suwayomi-Server.jar
-docker rm "$id"
-
-python3 tests/test-config-env.py /tmp/Suwayomi-Server.jar
+(
+  set -eu
+  dir=$(mktemp -d)
+  id=
+  trap 'if [ -n "$id" ]; then docker rm -v "$id" >/dev/null; fi; rm -rf -- "$dir"' EXIT
+  id=$(docker create tachi-docker:local)
+  docker cp "$id:/app/suwayomi-server/Suwayomi-Server.jar" "$dir/"
+  python3 tests/test-config-env.py "$dir/Suwayomi-Server.jar"
+)
 ```
 
 Add `--java /path/to/java` to choose a JDK. The image runs Java 25, so a pass on another version does not verify the image's runtime.
@@ -123,11 +132,16 @@ docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-ci:candidate . &&
 
 Run it as a non-root user with `jq` and Python 3. It runs the [configuration test](#configuration-test) inside an isolated Java 25 container, then the PostgreSQL and solver tests in disposable containers that do not touch your deployment or its data. The PostgreSQL test checks database-backed application operations, including after a restart and an outage. The solver test uses a local HTTP fixture instead of a third-party site.
 
-The script pulls digest-pinned PostgreSQL, FlareSolverr and Byparr images and points their local version tags at them. See [Compose deployments](compose.md) for deployment examples.
+The script pulls digest-pinned JDK, Python, PostgreSQL, FlareSolverr and Byparr images, builds `tachi-ci:config-test`, and points the local version tags of the last three at the pinned images. See [Compose deployments](compose.md) for deployment examples.
 
 ## CI
 
-[Regression validation](../.github/workflows/regression.yml) runs on pull requests and on demand. It has read-only repository permission and publishes nothing. To run it manually, the workflow file must be on the default branch ([GitHub requirement](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)):
+[Regression validation](../.github/workflows/regression.yml) runs on pull requests and on demand. It has read-only repository permission and publishes nothing.
+
+> [!IMPORTANT]
+> Validate changes in a pull request before you merge them. A push to `main` can [publish an image](#publication).
+
+To run the workflow manually, its file must be on the default branch ([GitHub requirement](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)):
 
 ```sh
 gh workflow run regression.yml --ref REPLACE_WITH_BRANCH
@@ -145,7 +159,7 @@ The offline tests use local test data. The native jobs download the Suwayomi JAR
 
 Regression runs package `v2.4.2539` and check the JAR against a fixed SHA-256. Publication runs validate the release they are about to publish. The baseline and candidate must contain an identical JAR. To move the regression release, change `FIXTURE_RELEASE` and `FIXTURE_JAR_SHA256` together in `validate.yml`.
 
-Keep the [pinned lifecycle baseline commit](#lifecycle-test) reachable in Git history. If you squash or rebase the modernization commits, update the baseline reference in the workflow and the example before relying on CI.
+CI builds the [lifecycle baseline](#lifecycle-test) from a pinned commit, so that commit must stay reachable in Git history. If a squash or rebase would drop it, update the reference in the workflow and the example before you rely on CI.
 
 ## Upstream compatibility
 
@@ -159,6 +173,16 @@ python3 scripts/upstream-compat.py check tests/fixtures/upstream-compat.json
 tag=$(sh scripts/suwayomi-release.sh resolve) &&
   python3 scripts/upstream-compat.py live --tag "$tag" --output /tmp/upstream-observed.json
 ```
+
+The reviewed baseline reports five `INFO` lines, which need no action:
+
+| Variable | Upstream difference | Here |
+|---|---|---|
+| `BASIC_AUTH_ENABLED` | Also writes the removed `server.basicAuthEnabled` | [Legacy variables](environment.md#legacy-variables) |
+| `BASIC_AUTH_USERNAME` | Also writes the removed `server.basicAuthUsername` | [Legacy variables](environment.md#legacy-variables) |
+| `BASIC_AUTH_PASSWORD` | Also writes the removed `server.basicAuthPassword` | [Legacy variables](environment.md#legacy-variables) |
+| `HIKARI_MAX_POOL_SIZE` | The README gives the default as `true` | A positive integer is required; the reviewed JAR's default is `6` |
+| `SYNCYOMI_API_KEY` | Reads `SYNCYOMI_API_KEY_FILE` but writes no setting | [Ignored](environment.md#syncyomi) |
 
 `live` reads the current default branch of [Suwayomi-Server-docker](https://github.com/Suwayomi/Suwayomi-Server-docker) and the JAR of the tag you give; the two are not a paired release. It needs `curl`, `jq`, `7z` and `sha256sum` to fetch them. `--output` must name a file that does not exist. The detector recognizes upstream's known source formats; it does not evaluate shell conditions or resolve HOCON substitutions.
 
@@ -196,8 +220,8 @@ A publication run:
 1. Resolves an exact Suwayomi release.
 2. Runs [validation](#ci) for it, and saves each platform's tested image archive with a record of the release, commit, run, attempt, image and JAR. The archive is checked before and after the tests.
 3. Verifies both archives and that they contain the same JAR, assembles them without rebuilding, and pushes `ghcr.io/taos15/tachi-docker:<release>`.
-4. Promotes that image's digest to `:latest` only if the release is still upstream latest.
-5. Creates a GitHub release if the tag has none. It is marked latest only if step 4 promoted the image **and** upstream still reports that release as latest. Existing releases are not updated.
+4. Promotes that image's digest to `:latest` only if the release is still upstream latest. An older release gets only its version tag.
+5. Creates a GitHub release if the tag has none. It is marked latest only if step 4 promoted the image **and** upstream still reports that release as latest; an older release therefore gets a non-latest GitHub release. Existing releases are not updated.
 
 > [!IMPORTANT]
 > If a validation job or the `publish` job fails, use **Re-run all jobs** or start a new run, not **Re-run failed jobs**. Publication accepts only archives from the current attempt, and re-running failed jobs does not rebuild a platform that passed. A new run or a full re-run resolves a `latest` request again, so it may select a newer release.
@@ -206,7 +230,7 @@ When changing workflows or scripts, preserve these guards: publishing only valid
 
 The guards have limits:
 
-- Rebuilding a release overwrites its version tag and can reuse the cached JAR and Ubuntu packages. Pin an image digest for a fixed image.
+- Rebuilding a release overwrites its version tag. Publication builds the candidate image without cache, so it fetches the JAR and Ubuntu packages again and the contents can differ. Pin an image digest for a fixed image.
 - Queue order is not version order.
 - Upstream can change between the final check and the registry write. A later run handles the new release.
 - Reruns of older workflow definitions and writes from elsewhere bypass the current guards.

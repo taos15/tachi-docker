@@ -83,8 +83,9 @@ Otherwise the links stay. If Chromium reports that the profile is still in use:
 The browser runs as the `PUID`/`PGID` user, the same as the server, and **without the Chromium sandbox**. A malicious page that exploits the browser can reach what the server can, including `/config` and the [passwords stored there](environment.md#passwords-and-secrets). The container boundary is the remaining isolation.
 
 - Do not set `PUID` or `PGID` to `0`, which would run the server and browser with root's user or group ID.
-- Enable [authentication](environment.md#supported-variables) before anyone else can reach the server. Without it, anyone who reaches the port can direct the browser to addresses that the container can access.
-- The server accepts a WebView WebSocket upgrade with a foreign `Origin` when authentication is off or valid Basic credentials are supplied. If you expose WebView through a reverse proxy, restrict that route to your trusted origin. Keep WebView disabled if you do not need it.
+- Keep WebView disabled if you do not need it.
+- A loopback port mapping does not stop a web page open in a browser on the Docker host from sending requests to the server. Enable [authentication](environment.md#supported-variables) even for local use, and always before anyone else can reach the server. Without it, anyone who can send requests to the port can direct the browser to addresses that the container can access.
+- Basic authentication does not add an `Origin` check. The server accepts a WebView WebSocket upgrade with a foreign `Origin` when authentication is off or valid Basic credentials are supplied. If you expose WebView through a reverse proxy, restrict that route to your trusted origin.
 - Enabling the sandbox with `-Djcef.use_sandbox=true` is not supported: it fails under Docker's default security settings.
 - Do not add `--privileged`, extra capabilities or unconfined seccomp or AppArmor profiles to make it work.
 - Do not share the display socket in `/tmp/.X11-unix` with the host or other containers. Xvfb listens on neither TCP nor the Linux abstract socket namespace.
@@ -94,10 +95,6 @@ The browser runs as the `PUID`/`PGID` user, the same as the server, and **withou
 s6 supervises Xvfb (display `:99`) and Suwayomi. Xvfb starts after the data directory and settings are prepared, and Suwayomi waits for the display before Java starts. Both run as `PUID`/`PGID`.
 
 Use `docker stop` so that the server can shut down Chromium and close its database. The [health check](storage-and-lifecycle.md#health-and-shutdown) does not test WebView.
-
-## Java options
-
-The image sets no heap or garbage collector options. Set them with `JAVA_TOOL_OPTIONS`, for example `-e JAVA_TOOL_OPTIONS=-Xmx1g`. A heap limit does not limit Chromium's memory; use a container memory limit for the total.
 
 ## Troubleshooting
 

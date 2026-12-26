@@ -415,10 +415,12 @@ server {{
                         "SYNCYOMI_API_KEY_FILE": self.secret_file(FILE_SECRET)})
         self.assert_untouched(before)
         # A present file takes precedence even when its newline-trimmed value is empty.
-        self.configure({"AUTH_PASSWORD": FILE_SECRET, "AUTH_PASSWORD_FILE": self.secret_file("\n\n")})
+        warning = "Ignoring empty AUTH_PASSWORD_FILE"
+        self.configure({"AUTH_PASSWORD": FILE_SECRET, "AUTH_PASSWORD_FILE": self.secret_file("\n\n")},
+                       diagnostic=warning)
         self.assert_untouched(before)
         self.configure({"AUTH_PASSWORD": "", "AUTH_PASSWORD_FILE": self.secret_file(""),
-                        "BASIC_AUTH_PASSWORD": LEGACY_SECRET})
+                        "BASIC_AUTH_PASSWORD": LEGACY_SECRET}, diagnostic=warning)
         self.verify({"server.authPassword": LEGACY_SECRET})
 
     def test_explicit_missing_or_non_file_secret_is_an_error(self):

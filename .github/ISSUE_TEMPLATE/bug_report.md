@@ -5,7 +5,7 @@ title: ''
 labels: bug
 ---
 
-Search existing issues and check the troubleshooting guide before reporting. Send extension bugs to the extension maintainer and server bugs that reproduce outside this image to [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/issues).
+Search existing issues and check the [troubleshooting guide](https://github.com/taos15/tachi-docker/blob/main/docs/storage-and-lifecycle.md#troubleshooting) before reporting. Send extension bugs to the extension maintainer and server bugs that reproduce outside this image to [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/issues).
 
 ## Environment
 

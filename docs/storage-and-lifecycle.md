@@ -19,7 +19,7 @@ For Docker Compose examples with H2, PostgreSQL, an optional solver and secret f
 
 ## Network access
 
-The `127.0.0.1:4567:4567` mapping limits access to the Docker host. Docker Engine older than 28.0.0 [can still expose such ports to the local network segment](https://docs.docker.com/engine/network/port-publishing/).
+The `127.0.0.1:4567:4567` mapping limits access to the Docker host. Web pages open in a browser on that host can still send requests to the server; see [WebView security](webview.md#security). Docker Engine older than 28.0.0 [can also expose such ports to the local network segment](https://docs.docker.com/engine/network/port-publishing/).
 
 For LAN or public access, publish on the required host address. First enable authentication in the server settings, restrict access with a firewall or VPN, and use TLS over untrusted networks. WebView runs an unsandboxed browser; read [WebView security](webview.md#security).
 
@@ -49,56 +49,98 @@ To change locations, stop the container, [back up](#back-up-and-restore), move t
 
 ## Back up and restore
 
-These commands cover `/config`. If you use PostgreSQL, also [back up the database](compose.md#back-up-and-restore).
+These blocks cover the [quick start](../README.md#quick-start) volume. For Compose stacks, including PostgreSQL, use the [Compose blocks](compose.md#back-up-and-restore). Each block stops at the first error and does not overwrite an earlier backup or an existing volume.
 
-Stop the container, then archive the volume into the current directory:
+> [!CAUTION]
+> The archive can contain credentials, including the plain-text passwords in `server.conf`; store it securely. It does not include secret files or server directories kept outside `/config`; back those up separately.
 
-```sh
-docker stop tachidesk
-docker run --rm \
-  -v tachidesk-config:/config:ro -v "$PWD":/backup \
-  alpine tar czf /backup/tachidesk-config.tar.gz -C /config .
-```
-
-If you are not upgrading, run `docker start tachidesk` after the archive succeeds. The archive can contain credentials; store it securely.
-
-To restore, extract into a new, empty volume and recreate the container with it:
+### Back up
 
 ```sh
-docker volume create tachidesk-restored
-docker run --rm \
-  -v tachidesk-restored:/config -v "$PWD":/backup:ro \
-  alpine tar xzf /backup/tachidesk-config.tar.gz -C /config
+(
+  set -eu
+  volume=tachidesk-config
+  backup="$HOME/tachi-backup-$(date +%Y%m%d-%H%M%S)"
+  mounted=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Name}}{{end}}{{end}}' tachidesk)
+  test "$mounted" = "$volume"
+  mkdir -m 700 "$backup"
+  docker stop tachidesk
+  docker run --rm -v "${volume}:/data:ro" -v "${backup}:/backup" \
+    alpine tar czf /backup/config.tar.gz -C /data .
+  echo "Backup complete: $backup"
+)
 ```
 
-For a bind mount, archive the host directory with ownership preserved.
+The block stops before it changes anything if `volume` is not the one mounted at `/config` in `tachidesk`. Use the archive only if it prints `Backup complete`. The container stays stopped; unless you are upgrading, run `docker start tachidesk`.
 
-`server.conf` stores passwords as plain text. A volume archive does not include secret files kept outside `/config`; back those up separately and protect them too.
+### Restore
+
+Set `backup` to the directory printed above:
+
+```sh
+(
+  set -eu
+  restored=tachidesk-restored
+  backup="$HOME/tachi-backup-YYYYMMDD-HHMMSS"
+  test -s "$backup/config.tar.gz"
+  if docker volume inspect "$restored" >/dev/null 2>&1; then
+    echo "$restored already exists" >&2
+    exit 1
+  fi
+  docker volume create "$restored" >/dev/null
+  docker run --rm -v "${restored}:/data" -v "${backup}:/backup:ro" \
+    alpine tar xzf /backup/config.tar.gz -C /data
+  echo "Restore complete: $restored"
+)
+```
+
+Do not use the volume unless the block prints `Restore complete`. The original volume is not changed, so you can check the copy while the original runs. Start it under another name on a free port, with the image the backup was made with (`tachi-docker:previous` after an upgrade) and the original's `PUID`, `PGID` and other options:
+
+```sh
+docker run -d --name tachidesk-restored \
+  -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
+  -p 127.0.0.1:4568:4567 \
+  -v tachidesk-restored:/config \
+  tachi-docker:local
+```
+
+The copy is a working server and runs scheduled tasks. If the original uses directories outside `/config`, mount copies of them, not the originals.
+
+For a bind mount, stop the container, archive the host directory with ownership preserved, and restore into a new, empty directory.
 
 ## Upgrade
 
-A newer server can migrate the database, so keep a backup and the previous image.
+A newer server can migrate the database, so keep a backup and the previous image. The steps below are for a `docker run` container; for the sample stacks, see [Compose upgrade](compose.md#upgrade). Some H2 upgrades download migration tools from their upstream hosts, such as `manticore-projects.com` and `repo1.maven.org`, so allow outbound HTTPS during the first start, even with WebView disabled. If a migration fails, check the log for the host, keep the backup untouched and retry on a fresh [restore](#restore) of it, or roll back.
 
 An installation without a saved `server.kcefEnabled = false` has [WebView](webview.md) enabled. It downloads the browser at startup if the installation is missing or its version does not match. To prevent this, set `KCEF_ENABLED=false` when you recreate the container.
 
-1. Find the current mounts and environment with `docker inspect tachidesk`. Reuse the same `/config` storage. The output can include passwords.
+1. Find the current mounts and environment with `docker inspect tachidesk`. Reuse the same `/config` storage. If it is an anonymous volume, note its long hexadecimal name and use that with `-v` and as `volume` in the backup block. The output can include passwords.
 
    Check every variable against [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), including aliases and `_FILE` variants. One that an older image ignored can now replace a saved setting or, if invalid, stop startup. `BIND_IP` and `BIND_PORT` values are now [saved to `server.conf`](environment.md#how-settings-are-saved), so removing them no longer restores the previous address or port.
-2. Stop the container and [back up `/config`](#back-up-and-restore). Leave it stopped.
+2. [Back up `/config`](#back-up). The block stops the container; leave it stopped. For a bind mount, stop it and archive the directory.
 3. Update your checkout, keep the old image and build:
 
    ```sh
-   docker tag "$(docker inspect --format '{{.Image}}' tachidesk)" tachi-docker:previous
-   docker build --no-cache -t tachi-docker:local .
+   (
+     set -eu
+     docker tag "$(docker inspect --format '{{.Image}}' tachidesk)" tachi-docker:previous
+     docker build --no-cache -t tachi-docker:local .
+   )
    ```
 
 4. Run `docker rm tachidesk`, without `-v`, and recreate the container with the same storage and options.
 5. Check the logged data directory and your library.
 
-To roll back, run `tachi-docker:previous` with a volume restored from the backup.
+To roll back, stop the new container, [restore the backup](#restore) into a new volume and run it with `tachi-docker:previous`.
 
 > [!IMPORTANT]
 > If the old container set `XDG_DATA_HOME`, keep it for the first start, or that directory is not checked. Move data outside `/config` to a path under it first. Older images changed ownership of `/config` recursively; this one does not, so correct ownership yourself if needed.
+
+## Java options
+
+The image sets no heap, garbage collector or native memory options. Pass Java options with `JAVA_TOOL_OPTIONS`, for example `-e JAVA_TOOL_OPTIONS=-Xmx1g`. Options in `JDK_JAVA_OPTIONS` take precedence over it. Java does not start with an option it does not recognize.
+
+The official image sets [`MALLOC_ARENA_MAX` and memory-tuning `JDK_JAVA_OPTIONS`](https://github.com/Suwayomi/Suwayomi-Server-docker#memory); you can set them here too. A heap limit does not limit Chromium's memory; use a container memory limit for the total.
 
 ## Health and shutdown
 
@@ -126,6 +168,7 @@ Back up before you move data or change ownership.
 | `abc (...) cannot ...` | Match `PUID`/`PGID` to the data owner, or fix host permissions, including parent directories. |
 | `configure: Invalid <variable>` | Correct or remove the variable. See [accepted values](environment.md#supported-variables). |
 | `configure: Cannot read <variable>_FILE` | Fix the path, or make the file readable by `PUID`/`PGID`. See [secrets](environment.md#passwords-and-secrets). |
+| `configure: Ignoring empty <variable>_FILE` (startup continues) | Put the password in the file, then restart. See [`_FILE` variables](environment.md#_file-variables). |
 | `configure: Cannot parse or resolve server.conf` | Back up, then fix the HOCON syntax, substitutions or includes. |
 | `configure: Configuration validation timed out` | Check slow or unreachable includes and storage. |
 | `configure: Cannot update server.conf safely` | Make `server.conf` and its directory writable and owned by `PUID`. |
@@ -133,6 +176,7 @@ Back up before you move data or change ownership.
 | `configure: Cannot restrict permissions` (startup continues) | Check the file's owner, links and mode. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
 | Other `configure:` message | Follow the message. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
 | `Cannot lock` the data directory | Stop the other container that uses it, and check that the volume [supports `flock`](webview.md#one-container-per-data-directory). |
+| Database migration fails after an upgrade | Allow outbound HTTPS to the host in the log, then retry on a fresh restore. See [Upgrade](#upgrade). |
 | WebView, CEF or Xvfb errors | See [WebView troubleshooting](webview.md#troubleshooting). |
 | Unhealthy or unreachable | Check startup errors, the port mapping and `BIND_IP`. First start can take longer. |
 | Older image exits with code 137 on stop | It can stall in shutdown without running out of memory. Back up and upgrade. |

@@ -20,6 +20,8 @@ For what each setting does, see the [upstream Docker reference](https://github.c
 | `socksport` | 1 to 65535 |
 | `array`, `object` | A HOCON list or map; JSON also works. `include` is not allowed |
 
+`EXTENSION_STORES` entries must be non-empty strings. Each `DOWNLOAD_CONVERSIONS` entry must be a map with a non-empty `target` string. `compressionLevel` (a number from 0 to 1), `callTimeout` and `connectTimeout` (durations) and `headers` (a map of strings) are optional; other properties are kept.
+
 ## How settings are saved
 
 - A variable with a non-empty value replaces the saved setting at every start. This also replaces changes made to that setting in the WebUI.
@@ -32,7 +34,7 @@ An invalid value stops startup and leaves `server.conf` unchanged. See [Troubles
 
 ## Example
 
-Save this as `compose.env.yaml` beside the [base Compose file](../examples/compose/compose.yaml). Use this example instead of the `auth-secret.yaml` overlay if you also want to set download and update options:
+Save this as `compose.env.yaml` in [`examples/compose`](../examples/compose). It replaces the `auth-secret.yaml` overlay when you also want to set download and update options:
 
 ```yaml
 services:
@@ -56,10 +58,10 @@ secrets:
     file: ./secrets/auth_password
 ```
 
-Replace the example store URL and [prepare the authentication secret](compose.md#authentication-secret), then run:
+Replace the example store URL, [create `secrets/auth_password`](compose.md#password-files) and [set up `.env`](compose.md#start-a-stack). Append `:compose.env.yaml` to `COMPOSE_FILE`, then run:
 
 ```sh
-docker compose -f compose.yaml -f compose.env.yaml up -d
+docker compose up -d
 ```
 
 Quote booleans and numbers in YAML. In a Compose file, write a literal `$` as `$$`.
@@ -82,7 +84,7 @@ See [Compose deployments](compose.md) for PostgreSQL and FlareSolverr-compatible
 - Trailing line feeds are removed; other characters, including spaces and carriage returns, are kept.
 - The file must be a readable UTF-8 regular file, at most 128 KiB. The user set by `PUID`/`PGID` reads it. Compose file secrets keep the host file's ownership and permissions.
 - A missing or unreadable file stops startup.
-- An empty file sets nothing: the saved password stays, or a legacy alias applies. The direct variable is not used.
+- A file that is empty, or holds only line feeds, logs `configure: Ignoring empty <variable>_FILE.` and startup continues. The saved password stays, or a legacy alias applies; the direct variable is not used. On a fresh installation with no other password configured, authentication can be left with an empty password. Make sure the file is not empty, and test login: a healthy container does not show that it works.
 
 ### LinuxServer `FILE__` variables
 

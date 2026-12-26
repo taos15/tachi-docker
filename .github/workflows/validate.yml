@@ -108,6 +108,8 @@ jobs:
           provenance: false
           sbom: false
           build-args: SUWAYOMI_RELEASE=${{ inputs.release || env.FIXTURE_RELEASE }}
+          # Publication must fetch current Ubuntu packages and the resolved JAR.
+          no-cache: ${{ inputs.export_images }}
           cache-from: type=gha,scope=candidate-${{ matrix.arch }}
           cache-to: type=gha,scope=candidate-${{ matrix.arch }},mode=max,ignore-error=true
       - name: Load the exact image archive and run lifecycle checks

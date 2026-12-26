@@ -330,6 +330,7 @@ class Configure {
                     int end = file.length();
                     while (end > 0 && file.charAt(end - 1) == '\n') end--;
                     value = nonempty(file.substring(0, end));
+                    if (value == null) System.err.println("configure: Ignoring empty " + row.secretFile() + ".");
                 } catch (IOException | RuntimeException e) {
                     throw new Failure("Cannot read " + row.secretFile() + ": supply a readable regular UTF-8 file within the size limit.");
                 }
