@@ -9,11 +9,11 @@ This guide covers images built from the current repository; [published images](.
 | `PUID`, `PGID` | `911` | User and group ID that run the server |
 | `TZ` | UTC | Time zone, such as `Europe/London` |
 | `UMASK` | `022` | Permission mask for new files |
-| `BIND_IP` | Saved setting, initially `0.0.0.0` | IPv4 listen address |
-| `BIND_PORT` | Saved setting, initially `4567` | Listen port, 1–65535 |
+| `BIND_IP` | Saved setting, initially `0.0.0.0` | IPv4 listen address; saved when set |
+| `BIND_PORT` | Saved setting, initially `4567` | Listen port, 1–65535; saved when set |
 | `XDG_DATA_HOME` | Unset | [Custom data location](#custom-data-location) |
 
-Change other settings in the WebUI, or in `server.conf` while the container is stopped. `BIND_IP` and `BIND_PORT` override saved settings at every start without rewriting the file. The container disables automatic browser opening and the system tray.
+Server settings can also be set through [environment variables](environment.md), in the WebUI, or in `server.conf` while the container is stopped. A variable replaces the saved setting at every start, and the value stays after you remove the variable. The container disables automatic browser opening and the system tray.
 
 With Docker Compose, after building the image:
 
@@ -88,11 +88,15 @@ docker run --rm \
 
 For a bind mount, archive the host directory with ownership preserved.
 
+`server.conf` stores passwords as plain text. A volume archive does not include secret files kept outside `/config`; back those up separately and protect them too.
+
 ## Upgrade
 
 A newer server can migrate the database, so keep a backup and the previous image.
 
-1. Find the current mounts and environment with `docker inspect tachidesk`. Reuse the same `/config` storage.
+1. Find the current mounts and environment with `docker inspect tachidesk`. Reuse the same `/config` storage. The output can include passwords.
+
+   Check every variable against [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), including aliases and `_FILE` variants. One that an older image ignored can now replace a saved setting or, if invalid, stop startup. `BIND_IP` and `BIND_PORT` values are now [saved to `server.conf`](environment.md#how-settings-are-saved), so removing them no longer restores the previous address or port.
 2. Stop the container and [back up `/config`](#back-up-and-restore). Leave it stopped.
 3. Update your checkout, keep the old image and build:
 
@@ -133,7 +137,14 @@ Back up before you move data or change ownership.
 | Path, symlink or file type refused | Put the expected directory or file under `/config` in place of the reported path. |
 | `sets a data-location property` | Locate and back up the old data. Place it in a supported directory under `/config`, then remove `user.home` or `suwayomi.tachidesk.config.server.rootDir` from the Java option variables. |
 | `abc (...) cannot ...` | Match `PUID`/`PGID` to the data owner, or fix host permissions, including parent directories. |
-| `BIND_IP` or `BIND_PORT` rejected | Correct or remove the variable. |
+| `configure: Invalid <variable>` | Correct or remove the variable. See [accepted values](environment.md#supported-variables). |
+| `configure: Cannot read <variable>_FILE` | Fix the path, or make the file readable by `PUID`/`PGID`. See [secrets](environment.md#passwords-and-secrets). |
+| `configure: Cannot parse or resolve server.conf` | Back up, then fix the HOCON syntax, substitutions or includes. |
+| `configure: Configuration validation timed out` | Check slow or unreachable includes and storage. |
+| `configure: Cannot update server.conf safely` | Make `server.conf` and its directory writable and owned by `PUID`. |
+| `configure: Cannot read or validate server.conf` | Check that the file and its includes are readable. With overrides set, save `server.conf` as UTF-8. |
+| `configure: Cannot restrict permissions` (startup continues) | Check the file's owner, links and mode. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
+| Other `configure:` message | Follow the message. See [existing `server.conf` files](environment.md#existing-serverconf-files). |
 | Unhealthy or unreachable | Check startup errors, the port mapping and `BIND_IP`. First start can take longer. |
 | Older image exits with code 137 on stop | It can stall in shutdown without running out of memory. Back up and upgrade. |
 

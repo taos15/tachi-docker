@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run against two locally built linux/amd64 images of the same Suwayomi release.
-# Example: sh tests/test-container-lifecycle.sh tachi-checkpoint2:local tachi-checkpoint1:automatic
+# Build the baseline from the Git ref preceding the changes under test.
+# Example: sh tests/test-container-lifecycle.sh tachi-docker:candidate tachi-docker:baseline
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -21,13 +22,14 @@ local_image() (
 )
 candidate=$(local_image "$1")
 baseline=$(local_image "$2")
-[ "$candidate" != "$baseline" ] || fail 'candidate and checkpoint 1 baseline are the same image'
+[ "$candidate" != "$baseline" ] || fail 'candidate and baseline are the same image'
 
 read -r uuid < /proc/sys/kernel/random/uuid
-prefix=tachi-cp2-$uuid
+prefix=tachi-lifecycle-$uuid
 label=io.tachi-docker.lifecycle=$prefix
 fresh=$prefix-fresh
 existing=$prefix-existing
+env_config=$prefix-env-config
 data=/config/.local/share/Tachidesk
 jar=/app/suwayomi-server/Suwayomi-Server.jar
 puid=12345
@@ -36,11 +38,13 @@ zone=Asia/Kathmandu
 stop_timeout=15
 about=/api/v1/settings/about
 current=
+secret_lane=false
 
 cleanup() {
     rc=$?
     trap - EXIT HUP INT TERM
-    if [ "$rc" -ne 0 ] && [ -n "$current" ]; then
+    # Do not dump raw diagnostics from a container that handled credentials.
+    if [ "$rc" -ne 0 ] && [ -n "$current" ] && [ "$secret_lane" = false ]; then
         docker container inspect --format '{{json .State}}' "$current" >&2 || :
         docker logs --tail 80 "$current" >&2 || :
     fi
@@ -71,14 +75,16 @@ start() {
         "$@" "$image" >/dev/null
 }
 
-offline() (
+offline_volume() (
     # Only call with the service stopped. Use the same numeric owner as Java.
-    entrypoint=$1
-    shift
+    mounted_volume=$1 entrypoint=$2
+    shift 2
     docker run --rm --pull=never --network none --label "$label" --no-healthcheck \
-        --mount "type=volume,source=$existing,target=/config" \
+        --mount "type=volume,source=$mounted_volume,target=/config" \
         --user "$puid:$pgid" --entrypoint "$entrypoint" "$candidate" "$@"
 )
+
+offline() { offline_volume "$existing" "$@"; }
 
 http() {
     docker exec "$current" curl --disable --noproxy '*' --silent --show-error \
@@ -135,11 +141,11 @@ stop_cleanly() {
 }
 
 snapshot_config() {
-    offline sh -ec 'sha256sum "$1"; stat -c "%i %y" "$1"' sh "$data/server.conf"
+    offline_volume "${1:-$existing}" sh -ec 'sha256sum "$1"; stat -c "%i %y" "$1"' sh "$data/server.conf"
 }
 
 assert_config_unchanged() {
-    [ "$(snapshot_config)" = "$config_snapshot" ] || fail 'persisted server.conf was rewritten'
+    [ "$(snapshot_config "${1:-$existing}")" = "$config_snapshot" ] || fail 'persisted server.conf was rewritten'
 }
 
 check_db() (
@@ -147,13 +153,13 @@ check_db() (
     # Shell can print SQL errors without exiting nonzero, so also check its output.
     output=$(offline java -cp "$jar" org.h2.tools.Shell \
         -url "jdbc:h2:$data/database;IFEXISTS=TRUE" -user '' -password '' -sql \
-        "$1 SCRIPT TO '/tmp/cp2-integrity.sql';
-         SELECT CASE WHEN COUNT(*) > 1 THEN 'CP2_SCHEMA_OK' END
+        "$1 SCRIPT TO '/tmp/lifecycle-integrity.sql';
+         SELECT CASE WHEN COUNT(*) > 1 THEN 'LIFECYCLE_SCHEMA_OK' END
            FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'PUBLIC';
-         SELECT VALUE_TEXT FROM CP2_LIFECYCLE WHERE ID = 1;" 2>&1) || fail "$output"
+         SELECT VALUE_TEXT FROM LIFECYCLE_PROBE WHERE ID = 1;" 2>&1) || fail "$output"
     if printf '%s\n' "$output" | grep -Eq 'Error:|SQL Exception:' ||
-        ! printf '%s\n' "$output" | grep -Fxq CP2_SCHEMA_OK ||
-        ! printf '%s\n' "$output" | grep -Fxq checkpoint-1-sentinel; then
+        ! printf '%s\n' "$output" | grep -Fxq LIFECYCLE_SCHEMA_OK ||
+        ! printf '%s\n' "$output" | grep -Fxq lifecycle-sentinel; then
         fail "H2 integrity or sentinel check failed: $output"
     fi
 )
@@ -182,7 +188,7 @@ normal_stop
 pass 'fresh default HTTP and Docker health, custom PUID/PGID, UMASK, TZ and graceful stop'
 
 start baseline "$existing" "$baseline"
-await 'checkpoint 1 HTTP' has_http 127.0.0.1 4567
+await 'baseline HTTP' has_http 127.0.0.1 4567
 baseline_version=$(service_version 127.0.0.1 4567)
 [ "$baseline_version" = "$candidate_version" ] ||
     fail "images must contain the same Suwayomi release ($candidate_version != $baseline_version)"
@@ -191,54 +197,63 @@ docker stop --timeout "$stop_timeout" "$current" >/dev/null
 # must shut down cleanly; still require the stopped baseline DB to be readable.
 case "$(state '{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}')" in
     'false false 0'|'false false 143') ;;
-    'false false 137') printf 'NOTE: checkpoint 1 baseline stopped with exit 137\n' ;;
+    'false false 137') printf 'NOTE: baseline stopped with exit 137\n' ;;
     *) fail 'unexpected baseline stop state' ;;
 esac
-check_db 'CREATE TABLE CP2_LIFECYCLE (ID INT PRIMARY KEY, VALUE_TEXT VARCHAR NOT NULL);
-          INSERT INTO CP2_LIFECYCLE VALUES (1, '\''checkpoint-1-sentinel'\'');'
+check_db 'CREATE TABLE LIFECYCLE_PROBE (ID INT PRIMARY KEY, VALUE_TEXT VARCHAR NOT NULL);
+          INSERT INTO LIFECYCLE_PROBE VALUES (1, '\''lifecycle-sentinel'\'');'
 
-persisted_ip=127.0.0.2
-persisted_port=14567
+original_ip=127.0.0.2
+original_port=14567
 override_ip=127.0.0.1
 override_port=14568
 wildcard_port=14569
+# Seed non-default saved values in the baseline's generated config.
 offline sh -ec '
     grep -Eq "^server\.ip[[:space:]]*=" "$1"
     grep -Eq "^server\.port[[:space:]]*=" "$1"
-    sed -i "s/^server\.ip[[:space:]]*=.*/server.ip = \"$2\" # lifecycle fixture/;
-            s/^server\.port[[:space:]]*=.*/server.port = $3 # lifecycle fixture/" "$1"
-    # Backdate so even an identical rewrite in the same second is visible.
-    touch -t 200001010000 "$1"
-' sh "$data/server.conf" "$persisted_ip" "$persisted_port"
-config_snapshot=$(snapshot_config)
+    sed -i "s/^server\.ip[[:space:]]*=.*/server.ip = \"$2\"/;
+            s/^server\.port[[:space:]]*=.*/server.port = $3/" "$1"
+' sh "$data/server.conf" "$original_ip" "$original_port"
 
 start override "$existing" "$candidate" --env "BIND_IP=$override_ip" --env "BIND_PORT=$override_port"
 ready "$override_ip" "$override_port"
-expect_refused "$persisted_ip" "$override_port"
-expect_refused "$override_ip" "$persisted_port"
+expect_refused "$original_ip" "$override_port"
+expect_refused "$override_ip" "$original_port"
 normal_stop
-assert_config_unchanged
 check_db ''
-pass 'same-release upgrade preserved H2 data; BIND_IP and BIND_PORT override persisted settings'
+pass 'same-release upgrade preserved H2 data and used the requested IPv4 address and port'
 
-start persisted "$existing" "$candidate"
-ready "$persisted_ip" "$persisted_port"
-expect_refused "$override_ip" "$persisted_port"
-expect_refused "$persisted_ip" "$override_port"
+# Snapshot after a full startup so upstream config migration, if needed, is
+# complete before comparing the file across starts with no overrides.
+config_snapshot=$(snapshot_config)
+start saved "$existing" "$candidate"
+ready "$override_ip" "$override_port"
+expect_refused "$original_ip" "$override_port"
+expect_refused "$override_ip" "$original_port"
 normal_stop
+assert_config_unchanged
 docker start "$current" >/dev/null
-ready "$persisted_ip" "$persisted_port"
+ready "$override_ip" "$override_port"
 normal_stop
 assert_config_unchanged
 check_db ''
-pass 'persisted IPv4 and port return after removing overrides and survive a stop/start'
+pass 'BIND_IP and BIND_PORT persist without the variables and survive a restart without rewriting server.conf'
 
 start wildcard "$existing" "$candidate" --env BIND_IP=0.0.0.0 --env "BIND_PORT=$wildcard_port"
 ready "$override_ip" "$wildcard_port"
-has_http "$persisted_ip" "$wildcard_port" || fail 'wildcard did not serve the second loopback IPv4 address'
+has_http "$original_ip" "$wildcard_port" || fail 'wildcard did not serve the second loopback IPv4 address'
+expect_refused "$override_ip" "$override_port"
+normal_stop
+config_snapshot=$(snapshot_config)
+
+start saved-wildcard "$existing" "$candidate"
+ready "$override_ip" "$wildcard_port"
+has_http "$original_ip" "$wildcard_port" || fail 'saved wildcard did not serve the second loopback IPv4 address'
+expect_refused "$override_ip" "$override_port"
 normal_stop
 assert_config_unchanged
-pass 'wildcard HTTP responds on both IPv4 addresses and Docker reports healthy'
+pass 'saved wildcard serves both IPv4 addresses on the new port and Docker reports healthy'
 
 jdwp_listening() {
     docker logs "$current" 2>&1 | grep -F 'Listening for transport dt_socket at address: 55005' >/dev/null
@@ -249,7 +264,7 @@ jdwp_listening() {
 start early "$existing" "$candidate" --env \
     'JAVA_TOOL_OPTIONS=-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:55005'
 await 'JVM suspended at startup' jdwp_listening
-expect_refused "$persisted_ip" "$persisted_port"
+expect_refused "$override_ip" "$wildcard_port"
 health_result=0
 docker exec "$current" sh /usr/local/bin/tachidesk-healthcheck || health_result=$?
 [ "$health_result" -eq 1 ] || fail "expected unready health check during early startup, got $health_result"
@@ -258,3 +273,83 @@ stop_cleanly
 assert_config_unchanged
 check_db ''
 pass 'deterministic pre-main stop without Docker SIGKILL; H2 still reads cleanly'
+
+# Keep synthetic credential files and authenticated requests off the command
+# line. The fixture volume is independent of the fresh and upgrade tests.
+secret_lane=true
+secret_dir=/config/.lifecycle-secrets
+auth_user=lifecycle-fixture
+auth_url=http://127.0.0.1:4567$about
+docker volume create --label "$label" "$env_config" >/dev/null
+docker run --rm --interactive --pull=never --network none --label "$label" --no-healthcheck \
+    --mount "type=volume,source=$env_config,target=/config" \
+    --user 0:0 --entrypoint sh "$candidate" -ec '
+        umask 077
+        mkdir "$1"
+        for source in upstream linuxserver; do
+            IFS= read -r password
+            printf "%s\n" "$password" > "$1/$source"
+        done
+        chown "$2" "$1" "$1/upstream" "$1/linuxserver"
+    ' sh "$secret_dir" "$puid:$pgid" <<'SYNTHETIC_PASSWORDS'
+fixture "quoted" 'apostrophe' \ / & $ #
+linuxserver & $ / \ "fallback"
+SYNTHETIC_PASSWORDS
+
+has_fixture_auth() {
+    code=$(docker exec "$current" sh -ec '
+        password=$(cat "$1")
+        printf "Authorization: Basic %s\n" "$(printf "%s:%s" "$2" "$password" | base64 | tr -d "\n")" |
+            curl --disable --noproxy "*" --silent --max-time 2 --header @- \
+                --output /dev/null --write-out "%{http_code}" "$3"
+    ' sh "$secret_dir/$1" "$auth_user" "$auth_url" 2>/dev/null) && [ "$code" = 200 ]
+}
+
+auth_ready() {
+    await 'authenticated HTTP' has_fixture_auth "$1"
+    response=$(http --dump-header - --output /dev/null "$auth_url" 2>/dev/null) ||
+        fail 'unauthenticated request did not receive an HTTP response'
+    if ! printf '%s\n' "$response" | grep -Eq '^HTTP/[^ ]+ (401|404)([[:space:]]|$)' ||
+        ! printf '%s\n' "$response" | grep -iq '^WWW-Authenticate: Basic'; then
+        fail 'unauthenticated request was not rejected'
+    fi
+    await 'Docker healthy with authentication enabled' has_health
+}
+
+start auth-file "$env_config" "$candidate" --env AUTH_MODE=BASIC_AUTH --env "AUTH_USERNAME=$auth_user" \
+    --env "AUTH_PASSWORD_FILE=$secret_dir/upstream"
+auth_ready upstream
+[ "$(docker exec "$current" stat -c '%a %u:%g' "$data/server.conf")" = "600 $puid:$pgid" ] ||
+    fail 'server.conf containing credentials must be private and owned by the service user'
+normal_stop
+pass 'AUTH_PASSWORD_FILE supplies the exact password; server.conf is private'
+
+start auth-linuxserver "$env_config" "$candidate" --env "FILE__AUTH_PASSWORD=$secret_dir/linuxserver"
+auth_ready linuxserver
+normal_stop
+config_snapshot=$(snapshot_config "$env_config")
+
+start auth-saved "$env_config" "$candidate"
+auth_ready linuxserver
+normal_stop
+assert_config_unchanged "$env_config"
+pass 'LinuxServer FILE__AUTH_PASSWORD works and persists after removing the variable'
+
+logged() { docker logs "$current" 2>&1 | grep -Fq "$1"; }
+
+reject_config() {
+    lane=$1 diagnostic=$2
+    shift 2
+    start "$lane" "$env_config" "$candidate" "$@"
+    await 'configuration rejection' logged 'Configuration preparation failed; Suwayomi was not started.'
+    logged "$diagnostic" || fail "expected initialization diagnostic: $diagnostic"
+    docker exec "$current" sh -ec '[ ! -e "$1" ] && [ ! -L "$1" ]' sh /run/tachidesk/data-root ||
+        fail 'failed initialization left a runtime data-root marker or could not be inspected'
+    stop_cleanly
+    assert_config_unchanged "$env_config"
+}
+
+reject_config missing-secret 'Cannot read AUTH_PASSWORD_FILE' \
+    --env "AUTH_PASSWORD_FILE=$secret_dir/missing" --env BIND_PORT=14570
+reject_config invalid-bind 'Invalid BIND_PORT' --env BIND_IP=127.0.0.2 --env BIND_PORT=65536
+pass 'invalid secret path and bind each leave server.conf unchanged and publish no runtime data-root marker'

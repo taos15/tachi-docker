@@ -1,6 +1,6 @@
 # Build and maintain tachi-docker
 
-Run these commands from the repository root. For runtime behavior, see [Storage, networking and lifecycle](storage-and-lifecycle.md).
+Run these commands from the repository root. For runtime behavior, see [Storage, networking and lifecycle](storage-and-lifecycle.md) and [Environment variables](environment.md).
 
 ## Choose a Suwayomi release
 
@@ -63,9 +63,25 @@ sh tests/test-promote-latest.sh    # needs jq
 
 These offline tests cover release selection, download validation and `latest` promotion. CI runs both before building; a failure blocks publication.
 
+### Configuration test
+
+CI does not run this test. Run it after changing [`Configure.java`](../root/app/suwayomi-server/Configure.java) or [`environment.tsv`](../root/app/suwayomi-server/environment.tsv), or when changing the Suwayomi release. It needs Python 3, a JDK that can run Java source files (such as 21 or 25) and a Suwayomi JAR, which you can copy from a built image:
+
+```sh
+id=$(docker create tachi-docker:local) &&
+  docker cp "$id:/app/suwayomi-server/Suwayomi-Server.jar" /tmp/Suwayomi-Server.jar
+docker rm "$id"
+
+python3 tests/test-config-env.py /tmp/Suwayomi-Server.jar
+```
+
+Add `--java /path/to/java` to choose a JDK. The image runs Java 25, so a pass on another version does not verify the image's runtime.
+
+[The test](../tests/test-config-env.py) covers all 51 server settings, legacy aliases, `_FILE` secrets, includes and rejected input. It does not start the server; use the [lifecycle test](#lifecycle-test) for runtime coverage, including `TZ` and LinuxServer `FILE__` handling. Run it as a non-root user, or the unreadable-secret case is skipped.
+
 ### Lifecycle test
 
-CI does not run this test. Run it before merging changes to startup, storage, permissions, networking or shutdown. It needs Linux and Docker, and compares your working tree with a baseline from a Git ref before your change. Build both with the same Suwayomi release:
+CI does not run this test. Run it before merging changes to startup, configuration, storage, permissions, networking or shutdown. It needs Linux and Docker, and compares your working tree with a baseline from a Git ref before your change. Build both with the same Suwayomi release:
 
 ```sh
 BASELINE_REF=REPLACE_WITH_PRE_CHANGE_REF
@@ -76,7 +92,7 @@ git archive "$BASELINE_REF" |
   sh tests/test-container-lifecycle.sh tachi-docker:candidate tachi-docker:baseline
 ```
 
-Using disposable, network-isolated `linux/amd64` containers, it checks that existing H2 data survives, network overrides do not rewrite `server.conf`, health and process identity are correct, and the new image stops without being force-killed.
+Using disposable, network-isolated `linux/amd64` containers, it checks that existing H2 data survives, `BIND_IP` and `BIND_PORT` values persist after the variables are removed, health and process identity are correct, and the new image stops without being force-killed.
 
 It does not cover ARM64 runtime behavior, published ports or alternative data locations (`XDG_DATA_HOME`, flat layouts, conflicts and symlinks).
 

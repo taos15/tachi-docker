@@ -227,6 +227,16 @@ if [[ -z $remembered && -n $xdg_root && $xdg_root != "$default_root" && $selecte
     ' bash "$volume" "$selected" "$remembered_file" || permission_error 'record the custom data directory in' "$remembered_file"
 fi
 
+# Run as the server user, with the same environment (including LinuxServer
+# FILE__ values), but without application JVM flags such as a suspend agent.
+# Java decodes environment bytes using the native locale, even when its default
+# file charset is UTF-8. Keep an inherited C/POSIX locale from corrupting secrets.
+app=/app/suwayomi-server
+if ! s6-setuidgid abc env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS \
+    LC_ALL=C.UTF-8 java -cp "$app/Suwayomi-Server.jar" "$app/Configure.java" "$selected" "$app/environment.tsv"; then
+    fail 'Configuration preparation failed; Suwayomi was not started.'
+fi
+
 temp=$(mktemp -- "$runtime_dir/.data-root.XXXXXX") || fail "Cannot stage $selection."
 trap 'rm -f -- "$temp"' EXIT
 if ! { printf '%s\n' "$selected" > "$temp" && chmod 0644 -- "$temp" && mv -fT -- "$temp" "$selection"; }; then
