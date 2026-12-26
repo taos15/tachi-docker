@@ -40,6 +40,7 @@ jobs:
       - name: Resolve the upstream JAR
         id: upstream
         env:
+          GH_TOKEN: ${{ github.token }}
           DISPATCH_RELEASE: ${{ github.event.client_payload.suwayomi_release }}
           MANUAL_RELEASE: ${{ inputs.suwayomi_release }}
         run: |
