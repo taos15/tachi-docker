@@ -153,15 +153,21 @@ If Xvfb reports that display `99` is already active after a forced stop, recreat
 
 Report image problems in [this repository](https://github.com/taos15/tachi-docker/issues). For the server and web UI, see the [Suwayomi troubleshooting wiki](https://github.com/Suwayomi/Suwayomi-Server/wiki/Troubleshooting).
 
-## Building and publishing
+## Image tags
 
-Builds need BuildKit. Without `SUWAYOMI_RELEASE`, a build selects the latest preview; add `--no-cache` to fetch it again instead of reusing a cached download. The build verifies GitHub's SHA-256 when available, or checks the size and archive integrity for older assets without a digest.
+Images are available at `ghcr.io/taos15/tachi-docker` for `linux/amd64` and `linux/arm64`.
 
-The image targets `linux/amd64` and `linux/arm64`. The publication workflow uses `ghcr.io/taos15/tachi-docker` with `latest` and exact upstream tags such as `v2.4.2539`.
+| Tag | What it contains |
+| --- | --- |
+| `latest` | The current production image. This tag moves as updates are published. |
+| `v2.4.2539` | The first image for that Suwayomi version. |
+| `v2.4.2539-rc.1` | A production packaging update for the same Suwayomi version. The suffix identifies the packaging revision, not an upstream prerelease. |
 
-Leave the GitHub repository variable `KCEF_NATIVE_VALIDATED` unset until a maintainer has verified WebView rendering, shutdown with a browser open, restart, and offline reuse on **native AMD64 and ARM64**. Build and HTTP smoke tests do not replace that first-release check. After setting the variable to `true`, trusted build runs can publish to GHCR. Historical builds do not replace `latest`.
+Pin a versioned tag to keep using the same image.
 
-Run **Build container image** on the default branch to publish an exact upstream tag. For a failed publication, use **Re-run all jobs** so both architecture archives come from the same attempt.
+### Local builds
+
+Use BuildKit and the command in [Quick start](#quick-start). Set `SUWAYOMI_RELEASE` to an exact upstream tag, or omit that build argument to select the latest upstream preview. Add `--no-cache` to fetch a fresh copy instead of reusing a cached download.
 
 ## Credits and License
 

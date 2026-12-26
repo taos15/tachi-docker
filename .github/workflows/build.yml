@@ -78,10 +78,10 @@ jobs:
       - name: Build an OCI archive on the native runner
         run: |
           test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = "linux/$ARCH"
-          docker buildx build --platform "linux/$ARCH" --tag "ghcr.io/${GITHUB_REPOSITORY,,}:$RELEASE" \
+          docker buildx build --platform "linux/$ARCH" --tag tachi-ci:candidate \
             --build-arg "SUWAYOMI_RELEASE=$RELEASE" --build-arg "SUWAYOMI_SHA256=$SHA256" \
             --label "org.opencontainers.image.version=$RELEASE" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --provenance=false --sbom=false --output "type=oci,dest=$RUNNER_TEMP/image.tar" .
+            --provenance=false --sbom=false --output "type=oci,oci-mediatypes=true,dest=$RUNNER_TEMP/image.tar" .
       - name: Check HTTP readiness and graceful shutdown of the archived image
         timeout-minutes: 5
         run: |
@@ -122,6 +122,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' && vars.KCEF_NATIVE_VALIDATED == 'true' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # At cutover, retire old publishing runs before enabling the gate; reruns use their original workflow.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -135,68 +136,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # Check release tags and prevent promotion of older packaging commits.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Re-run all jobs if publication fails; do not mix attempts.
           pattern: image-*-${{ github.run_attempt }}
           path: ${{ runner.temp }}/images
           digest-mismatch: error
-      - name: Publish the tested manifests by digest and promote the current release
-        id: image
+      - name: Version and publish the tested image
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          for arch in amd64 arm64; do
-            test -s "$RUNNER_TEMP/images/image-$arch-$GITHUB_RUN_ATTEMPT/image.tar"
-          done
-          export DOCKER_CONFIG="$RUNNER_TEMP/tachi-docker-auth"
-          authfile="$DOCKER_CONFIG/config.json"
           umask 077
-          mkdir "$DOCKER_CONFIG"
-          trap 'rm -f -- "$authfile"' EXIT
-          jq -n '{auths:{"ghcr.io":{auth:((env.GITHUB_ACTOR + ":" + env.GH_TOKEN) | @base64)}}}' > "$authfile"
-          manifests=()
-          for arch in amd64 arm64; do
-            archive="oci-archive:$RUNNER_TEMP/images/image-$arch-$GITHUB_RUN_ATTEMPT/image.tar"
-            digest=$(skopeo inspect --raw "$archive" | sha256sum)
-            reference="$image@sha256:${digest%% *}"
-            skopeo copy --dest-authfile "$authfile" --preserve-digests "$archive" "docker://$reference"
-            manifests+=("$reference")
-          done
-          docker buildx imagetools create --tag "$image:$RELEASE" --metadata-file "$RUNNER_TEMP/index.json" "${manifests[@]}"
-          index=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index.json")
-
-          promoted=false
-          latest=$(sh scripts/suwayomi-release.sh resolve-ci)
-          if [[ "$latest" == "$RELEASE $SHA256" ]]; then
-            skopeo copy --authfile "$authfile" --all --preserve-digests "docker://$image@$index" "docker://$image:latest"
-            promoted=true
-          fi
-          printf 'promoted=%s\n' "$promoted" >> "$GITHUB_OUTPUT"
-      - name: Record the GitHub release after successful publication
-        env:
-          PROMOTED: ${{ steps.image.outputs.promoted }}
-        run: |
-          response="$RUNNER_TEMP/release.json"
-          status=$(curl --silent --show-error --retry 2 --max-time 30 --output "$response" --write-out '%{http_code}' \
-            --header "Authorization: Bearer $GH_TOKEN" --header 'Accept: application/vnd.github+json' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE")
-          make_latest=false
-          if [[ "$PROMOTED" == true ]]; then
-            latest=$(sh scripts/suwayomi-release.sh resolve-ci)
-            if [[ "$latest" == "$RELEASE $SHA256" ]]; then make_latest=true; fi
-          fi
-          marker="<!-- tachi-docker JAR: $SHA256 -->"
-          case "$status" in
-            200)
-              if [[ "$make_latest" == true ]]; then
-                # Replace only our marker line; keep the maintainer's release notes.
-                jq -r --arg marker "$marker" '(.body // "" | split("\n") |
-                  map(select(test("^<!-- tachi-docker JAR: [0-9a-f]{64} -->\\r?$") | not)) + [$marker]) | join("\n")' \
-                  "$response" | gh release edit "$RELEASE" --repo "$GITHUB_REPOSITORY" --latest --notes-file -
-              fi ;;
-            404)
-              printf 'Docker image: %s\n\n%s\n' "\`ghcr.io/${GITHUB_REPOSITORY,,}:$RELEASE\`" "$marker" |
-                gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-                  --latest="$make_latest" --notes-file - ;;
-            *) echo "Release lookup failed (HTTP $status)" >&2; exit 1 ;;
-          esac
+          sh scripts/suwayomi-release.sh publish "$RELEASE" "$SHA256" \
+            "$RUNNER_TEMP/images/image-amd64-$GITHUB_RUN_ATTEMPT/image.tar" \
+            "$RUNNER_TEMP/images/image-arm64-$GITHUB_RUN_ATTEMPT/image.tar"
