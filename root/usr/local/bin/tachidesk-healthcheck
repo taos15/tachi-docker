@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+# Inspect the supervised JVM's live TCP listeners; a different process on the
+# default port must not make a not-yet-started or failed server look healthy.
+pid=$(s6-svstat -o pid /run/service/svc-tachidesk 2>/dev/null) || exit 1
+[ "$pid" -gt 0 ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = java ] || exit 1
+endpoints=$(LC_ALL=C s6-setuidgid abc netstat -tlnpW 2>/dev/null | \
+    awk -v owner="$pid/java" '$1 ~ /^tcp/ && $6 == "LISTEN" && $7 == owner {print $4}')
+
+serves_http() {
+    # The root may require auth or be disabled in a subpath deployment. A
+    # response still establishes that the connector is accepting requests.
+    code=$(curl --disable --noproxy '*' --silent --max-time 2 --output /dev/null \
+        --write-out '%{http_code}' "http://$1:$2/" 2>/dev/null) || return 1
+    case "$code" in
+        [23][0-9][0-9]|401|403|404) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+for endpoint in $endpoints; do
+    host=${endpoint%:*}
+    port=${endpoint##*:}
+    case "$host" in
+        0.0.0.0) host=127.0.0.1 ;;
+        ::|\[::\]) host='[::1]' ;;
+        \[*\]) ;;
+        *:*) host="[$host]" ;;
+    esac
+    serves_http "$host" "$port" && exit 0
+done
+exit 1

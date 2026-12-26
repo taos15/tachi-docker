@@ -1,44 +1,21 @@
 ---
-name: "🐞 Bug report"
-title: "[Bug] <short description>"
-about: "Report a bug"
-labels: "bug"
+name: Bug report
+about: Report a problem with the tachi-docker image
+title: ''
+labels: bug
 ---
 
-**PLEASE READ THIS**
+Check the [README](https://github.com/taos15/tachi-docker#support) and search existing issues. Report server bugs that also occur outside this image to [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/issues).
 
-I acknowledge that:
+## Environment
 
-- I have updated to the latest version of the app.
-- I have tried the troubleshooting guide described in `README.md`
-- If this is a request for adding/changing an extension it should be brought up to your extension repo.
-- If this is an issue with some extension not working properly, It does work inside Tachiyomi as intended.
-- I have searched the existing issues and this is a new ticket **NOT** a duplicate or related to another open issue
-- I will fill out the title and the information in this template
-
-Note that the issue will be automatically closed if you do not fill out the title or requested information.
-
-**DELETE THIS SECTION IF YOU HAVE READ AND ACKNOWLEDGED IT**
-
----
-
-## Device information
-- Suwayomi-Server version: (Example: v1.0.0-r1438-win32)
-- Server Operating System: (Example: Ubuntu 20.04)
-- Server Desktop Environment: N/A or (Example: Gnome 40)
-- Server JVM version: bundled with win32 or (Example: Java 8 Update 281 or OpenJDK 8u281)
-- Client Operating System: <usually the same as above Server Operating System>
-- Client Web Browser: (Example: Google Chrome 89.0.4389.82) 
+- Image tag or digest, host architecture and Docker version:
+- Relevant port and volume mappings:
 
 ## Steps to reproduce
-1. First Step
-2. Second Step
 
-### Expected behavior
-Describe what should have happened. Remove this line after you are done.
+Include the expected and actual behavior.
 
-### Actual behavior
-Describe what happens instead. Remove this line after you are done.
+## Logs or configuration
 
-## Other details
-Describe additional details If necessary. Remove this line after you are done.
+Share only the relevant excerpts. Remove passwords, tokens and other private information.

@@ -1,7 +1,22 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-exec \
-    s6-notifyoncheck -d -n 300 -w 1000 -c "nc -z localhost 8085" \
-    s6-setuidgid abc java -Dsuwayomi.suwayomi-server.config.server.rootDir="/config" -jar /app/suwayomi-server/Suwayomi-Server.jar \
-    -nobrowser -data=/config
+set -eu
+
+runtime=/run/tachidesk
+if ! IFS= read -r data_root < "$runtime/data-root" || [[ -z $data_root ]]; then
+    echo 'Suwayomi: persistent data initialization did not complete; see init-tachidesk-config logs.' >&2
+    exit 1
+fi
+
+attempt=0
+until [[ -s $runtime/x-display && -S /tmp/.X11-unix/X99 ]]; do
+    if (( ++attempt > 50 )); then
+        echo 'Suwayomi: Xvfb did not become ready; waiting for the display service before starting Java.' >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+exec s6-setuidgid abc env HOME=/config DISPLAY=:99 DBUS_SESSION_BUS_ADDRESS=disabled: \
+    /usr/local/bin/tachidesk-java "$data_root"

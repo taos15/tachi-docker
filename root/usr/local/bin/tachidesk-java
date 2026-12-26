@@ -1,0 +1,35 @@
+#!/bin/bash
+set -eu
+
+data_root=$1
+# Keep the same directory lock as init, held across exec for Java's lifetime.
+exec 9<"$data_root"
+if ! flock -n 9; then
+    echo 'Suwayomi: Cannot lock the data directory. Stop the other container using it and check that the volume supports flock.' >&2
+    exit 1
+fi
+
+recover_chromium_profile() {
+    local profile=$data_root/cache/kcef actual_profile lock_target link status=0
+    [[ -L $profile/SingletonLock ]] || return 0
+
+    # Don't clean up a redirected profile or one on a separate mount.
+    IFS= read -r -d '' actual_profile < <(realpath -ez -- "$profile") || return 0
+    [[ $actual_profile == "$profile" && $(findmnt -n -o TARGET --target "$profile") == /config ]] || return 0
+    IFS= read -r -d '' lock_target < <(readlink -z -- "$profile/SingletonLock") || return 0
+    [[ $lock_target =~ ^[a-zA-Z0-9_.-]+-[1-9][0-9]*$ ]] || return 0
+
+    pgrep -x 'cef_server|jcef_helper|chrome|chromium' >/dev/null || status=$?
+    (( status == 1 )) || return 0 # No matching process, not a failed check.
+    for link in "$profile"/Singleton{Socket,Cookie,Lock}; do
+        if [[ -L $link ]]; then
+            rm -f -- "$link" || echo 'Suwayomi: Could not clear a stale Chromium profile link.' >&2
+        fi
+    done
+}
+
+recover_chromium_profile
+
+prefix=suwayomi.tachidesk.config.server
+exec java "-D$prefix.rootDir=$data_root" "-D$prefix.systemTrayEnabled=false" \
+    "-D$prefix.initialOpenInBrowserEnabled=false" -jar /app/suwayomi-server/Suwayomi-Server.jar

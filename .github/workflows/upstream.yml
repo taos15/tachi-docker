@@ -1,0 +1,43 @@
+name: Check upstream releases
+
+on:
+  schedule:
+    - cron: '0 0,12 * * *'
+
+permissions: {}
+
+jobs:
+  check:
+    if: vars.KCEF_NATIVE_VALIDATED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # Required to send repository_dispatch.
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Dispatch a build when upstream changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream=$(sh scripts/suwayomi-release.sh resolve-ci)
+          read -r release sha256 <<< "$upstream"
+          marker="$RUNNER_TEMP/latest-release.json"
+          status=$(curl --silent --show-error --retry 2 --max-time 30 --output "$marker" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" --header 'Accept: application/vnd.github+json' \
+            --header 'Cache-Control: no-cache' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest")
+          case "$status" in
+            200)
+              published=$(jq -er '.tag_name | strings | select(length > 0)' "$marker")
+              if [[ "$published" == "$release" ]] &&
+                 jq -e --arg marker "<!-- tachi-docker JAR: $sha256 -->" \
+                   '(.body // "" | split("\n") | map(rtrimstr("\r")) | index($marker)) != null' "$marker" >/dev/null; then
+                exit 0
+              fi ;;
+            404) ;; # No published marker yet.
+            *) echo "Release marker lookup failed (HTTP $status)" >&2; exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/dispatches" --method POST \
+            -f event_type=Upstream-release -f "client_payload[suwayomi_release]=$release"

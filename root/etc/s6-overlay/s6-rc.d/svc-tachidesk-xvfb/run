@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+runtime=/run/tachidesk
+[ -f "$runtime/data-root" ] || exec s6-pause
+
+# /tmp can be mounted separately from the image. Xvfb runs as abc, so give
+# it a standard sticky socket directory rather than starting it as root.
+[ -d /tmp/.X11-unix ] || mkdir -m 1777 -- /tmp/.X11-unix
+if [ -L /tmp/.X11-unix ] || [ "$(stat -c '%u:%g:%a' -- /tmp/.X11-unix)" != 0:0:1777 ]; then
+    echo 'Suwayomi: /tmp/.X11-unix must be a root-owned directory with mode 1777.' >&2
+    exit 1
+fi
+
+# Do not gate the s6-rc up transition on readiness. The Java launcher
+# waits independently, so a display failure cannot block shutdown.
+exec s6-setuidgid abc env HOME=/config Xvfb :99 -displayfd 3 \
+    -screen 0 1280x1024x24 -nolisten tcp -nolisten local 3>"$runtime/x-display"

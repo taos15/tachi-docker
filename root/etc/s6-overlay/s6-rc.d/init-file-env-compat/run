@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+
+# Resolute's with-contenv preserves the final LF that the old Alpine
+# envdir reader stripped. Normalize only LinuxServer's FILE__ copies,
+# never an ordinary environment value or a Suwayomi _FILE source.
+envdir=/run/s6/container_environment
+[[ -d $envdir && ! -L $envdir && -O $envdir ]] || exit 0
+
+tmp=''
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+for pointer in "$envdir"/FILE__*; do
+    [[ -f $pointer && ! -L $pointer && -O $pointer ]] || continue
+    name=${pointer##*/}
+    name=${name//FILE__/}  # Match LinuxServer's init-envfile name handling.
+    case $name in
+        ''|.*|*=*) continue ;;  # Not a name read by envdir.
+    esac
+    dest=$envdir/$name
+    [[ -f $dest && ! -L $dest && -O $dest ]] || continue
+    last=$(tail -c 1 -- "$dest" | od -An -tu1)
+    [[ $last =~ ^[[:space:]]*10$ ]] || continue
+
+    source=$(<"$pointer")
+    # A missing FILE__ source leaves the direct value alone. Check that
+    # init-envfile copied the current source before rewriting its output.
+    if [[ ! -f $source ]] || ! cmp -s -- "$source" "$dest"; then
+        continue
+    fi
+
+    tmp=$(mktemp -- "$envdir/.file-env-compat.XXXXXX")
+    # An LF-only secret becomes absent; Suwayomi also ignores an empty value.
+    head -c -1 -- "$dest" > "$tmp"
+    chmod --reference="$dest" -- "$tmp"
+    mv -fT -- "$tmp" "$dest"
+    tmp=''
+done

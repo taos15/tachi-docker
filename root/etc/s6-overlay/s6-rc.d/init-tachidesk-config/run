@@ -1,20 +1,226 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-# # create symlinks for server.conf
-# ln -s /defaults/server.conf /config/server.conf
+set -eu
 
-# Pre-stage some files & directories for permissions purposes
-mkdir -p /app/
-mkdir -p /build
+volume=/config
+default_root=$volume/.local/share/Tachidesk
+runtime_dir=/run/tachidesk
+selection=$runtime_dir/data-root
+remembered_file=$volume/.tachidesk-data-root
+database_files=(database.mv.db database.h2.db)
+core_files=(server.conf "${database_files[@]}" database.trace.db database.lock.db)
+app_dirs=(android-compat extensions settings webUI)
+library_dirs=(downloads local backups manga-local)
+state_dirs=("${app_dirs[@]}" "${library_dirs[@]}" cache logs bin manga-thumbnails anime-thumbnails)
 
-# permissions
-lsiown -R abc:abc \
-    /config \
-    /home \
-    /app/suwayomi-server \
-    /build
+fail() {
+    printf 'init-tachidesk-config: %s\n' "$*" >&2
+    exit 1
+}
 
-if [ -f "/build/Suwayomi-Server.jar" ]; then
-    mv -f /build/Suwayomi-Server.jar /app/suwayomi-server/Suwayomi-Server.jar
+# Clear readiness before any check that can fail.
+[[ -d $runtime_dir ]] || mkdir -m 0755 -- "$runtime_dir" || fail "Cannot create $runtime_dir."
+[[ ! -L $runtime_dir && $(stat -c '%u:%g:%a' -- "$runtime_dir") == 0:0:755 ]] ||
+    fail "$runtime_dir must be a root-owned directory with mode 0755."
+rm -f -- "$selection" || fail "Cannot clear $selection."
+
+# Check quoted JVM options without evaluating them or logging their values.
+root_property="(^|[[:space:]])-D(suwayomi\.tachidesk\.config\.server\.rootDir|user\.home)(=|[[:space:]]|$)"
+for var in JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS; do
+    opts=${!var-}
+    opts=${opts//[\"\']/}
+    if [[ $opts =~ $root_property ]]; then
+        fail "$var sets a data-location property (suwayomi.tachidesk.config.server.rootDir or user.home). Back up and inspect the old data location, then move or mount that data at a supported path under /config and remove the property override before starting."
+    fi
+done
+
+volume_path() {
+    [[ ( $1 == "$volume" || $1 == "$volume/"* ) && $1 != *[$'\r\n']* ]]
+}
+
+exists() {
+    [[ -e $1 || -L $1 ]]
+}
+
+resolve_root() {
+    local path
+    # Keep trailing newlines so that the path check can reject them.
+    IFS= read -r -d '' path < <(realpath -mz -- "$1") || fail "Cannot resolve data directory: $1."
+    if ! volume_path "$path"; then
+        fail "Data directory $1 does not safely resolve under /config. Back up and move or mount the old data at a supported path under /config before starting."
+    fi
+    printf '%s\n' "$path"
+}
+
+[[ -d $volume && ! -L $volume ]] || fail 'Mount the persistent volume at /config (not a symlink).'
+default_root=$(resolve_root "$default_root") || exit 1
+[[ $default_root != "$volume" ]] || fail 'The normal Tachidesk data directory aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
+xdg_root=
+if [[ -n ${XDG_DATA_HOME:-} ]]; then
+    if ! volume_path "$XDG_DATA_HOME" || [[ $XDG_DATA_HOME/ == */../* ]]; then
+        fail 'XDG_DATA_HOME must be an absolute path at or below /config without parent traversal. Back up and move or mount the old XDG_DATA_HOME/Tachidesk data under /config, then update or unset XDG_DATA_HOME.'
+    fi
+    # Check the home and its Tachidesk child separately; either can escape via a symlink.
+    xdg_home=$(resolve_root "$XDG_DATA_HOME") || exit 1
+    xdg_root=$(resolve_root "$xdg_home/Tachidesk") || exit 1
+    [[ $xdg_root != "$volume" ]] || fail 'XDG_DATA_HOME/Tachidesk aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
 fi
+
+remembered_error() {
+    fail "$1 Back up the volume and restore the intended custom XDG_DATA_HOME/Tachidesk path. Remove $remembered_file only after deliberately migrating or retiring that data root."
+}
+
+remembered=
+if exists "$remembered_file"; then
+    # A successful NUL-delimited read means the marker contains a NUL.
+    if [[ -L $remembered_file || ! -f $remembered_file ]] ||
+        ! marker_size=$(stat -c %s -- "$remembered_file") || (( marker_size > 4096 )) ||
+        IFS= read -r -d '' remembered < "$remembered_file" || [[ $remembered != *$'\n' ]]; then
+        remembered_error "$remembered_file is not a valid selection file."
+    fi
+    remembered=${remembered%$'\n'}
+    if ! volume_path "$remembered" || [[ $remembered == "$volume" || $remembered == "$default_root" || ! -d $remembered ]]; then
+        remembered_error 'The recorded custom data directory is invalid or no longer exists.'
+    fi
+    [[ $(resolve_root "$remembered") == "$remembered" ]] || remembered_error 'The recorded custom data directory no longer resolves to its original path.'
+    if [[ -n $xdg_root && $xdg_root != "$remembered" ]]; then
+        remembered_error 'XDG_DATA_HOME would change the recorded custom data directory.'
+    fi
+fi
+custom_root=${remembered:-$xdg_root}
+if [[ $custom_root == "$default_root" ]]; then
+    custom_root=
+fi
+
+nonempty_dir() {
+    local entry
+    entry=$(find "$1" -mindepth 1 -maxdepth 1 -printf x -quit) || fail "Cannot inspect directory $1."
+    [[ -n $entry ]]
+}
+
+populated() {
+    local root=$1 name path has_config=false
+    [[ -d $root ]] || return 1
+    # Any entry at an explicit or remembered custom root is data, even a dangling symlink.
+    if [[ $root != "$volume" && $root != "$default_root" ]]; then
+        nonempty_dir "$root"
+        return
+    fi
+
+    local dirs=("${app_dirs[@]}")
+    for name in "${database_files[@]}"; do
+        exists "$root/$name" && return 0
+    done
+
+    # A flat server.conf may be a sample. A library mount alone is not evidence either.
+    exists "$root/server.conf" && has_config=true
+    if [[ $root == "$default_root" ]]; then
+        [[ $has_config == true ]] && return 0
+        dirs+=("${library_dirs[@]}")
+    fi
+    for name in "${dirs[@]}"; do
+        path=$root/$name
+        [[ -L $path ]] && return 0
+        if [[ -d $path ]] && { [[ $has_config == true ]] || nonempty_dir "$path"; }; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+candidates=("$volume" "$default_root")
+if [[ -n $custom_root ]]; then
+    candidates+=("$custom_root")
+fi
+selected=
+for root in "${candidates[@]}"; do
+    if exists "$root" && [[ ! -d $root ]]; then
+        fail "Expected a data directory at $root. Back up and resolve this path before starting."
+    fi
+    if populated "$root"; then
+        if [[ -n $selected ]]; then
+            fail "Conflicting Suwayomi data directories: $selected and $root. Back up both, choose one, and move the other out of the candidate locations before restarting. No data was moved."
+        fi
+        selected=$root
+    fi
+done
+if [[ -n $remembered ]]; then
+    [[ -z $selected || $selected == "$remembered" ]] ||
+        remembered_error "The recorded custom data directory has no recognized state, but $selected does."
+    # Reuse an empty recorded directory after an interrupted first startup.
+    selected=$remembered
+fi
+if exists "$volume/server.conf" && [[ $selected != "$volume" ]]; then
+    if [[ -z $selected ]]; then
+        fail 'Found a lone /config/server.conf with no populated data directory. Back it up, then move it into the intended Tachidesk data directory or move it aside if it is just a sample.'
+    fi
+    printf 'init-tachidesk-config: Ignoring uncorroborated /config/server.conf; using existing data at %s (older default images used the nested config). Back up both before relocating any settings.\n' "$selected" >&2
+fi
+if [[ -n $xdg_root && -n $selected && $selected != "$xdg_root" ]]; then
+    printf 'init-tachidesk-config: XDG_DATA_HOME points to %s, which has no recognized data; reusing %s without moving anything. Migrate your data explicitly to change locations.\n' "$xdg_root" "$selected" >&2
+fi
+selected=${selected:-${custom_root:-$default_root}}
+
+permission_error() {
+    fail "abc ($(id -u abc):$(id -g abc)) cannot $1 $2. Check PUID/PGID and fix permissions for this path and any inaccessible ancestors on the host. No recursive ownership changes were made."
+}
+
+check_alias() {
+    local path=$1 target
+    [[ -L $path ]] || return 0
+    target=$(resolve_root "$path") || exit 1
+    [[ $target != "$volume" && $target != "$selected" ]] || fail "$path aliases a data root. Remove the alias or move its content into a dedicated path under /config."
+    [[ -e $path ]] || fail "$path is a dangling symlink. Restore its target or remove the alias before starting."
+}
+
+# LinuxServer initializes abc and /config. Check access without changing ownership.
+s6-setuidgid abc mkdir -p -- "$selected" || permission_error 'create or access' "$selected"
+if ! s6-setuidgid abc test -r "$selected" ||
+    ! s6-setuidgid abc test -w "$selected" ||
+    ! s6-setuidgid abc test -x "$selected"; then
+    permission_error 'read, write or traverse' "$selected"
+fi
+for name in "${core_files[@]}"; do
+    path=$selected/$name
+    exists "$path" || continue
+    check_alias "$path"
+    [[ -f $path ]] || fail "Expected a regular file at $path. Back up and resolve this path before starting."
+    if ! s6-setuidgid abc test -r "$path" || ! s6-setuidgid abc test -w "$path"; then
+        permission_error 'read or write' "$path"
+    fi
+done
+for name in "${state_dirs[@]}"; do
+    check_alias "$selected/$name"
+done
+
+# Exclude a running container using the selected data directory before writes.
+exec 9<"$selected"
+flock -n 9 || fail 'Cannot lock the Suwayomi data directory. Stop the other container using it and check that the volume supports flock.'
+
+if [[ -z $remembered && $selected == "$custom_root" ]]; then
+    # Publish without overwriting a pre-existing marker (including a symlink).
+    s6-setuidgid abc bash -eu -c '
+        umask 022
+        tmp=$(mktemp -- "$1/.tachidesk-data-root.XXXXXX")
+        trap '\''rm -f -- "$tmp"'\'' EXIT
+        printf "%s\n" "$2" > "$tmp"
+        ln -T -- "$tmp" "$3"
+    ' bash "$volume" "$selected" "$remembered_file" || permission_error 'record the custom data directory in' "$remembered_file"
+fi
+
+# Preserve the service environment, but not JVM flags that can suspend setup.
+# Use a UTF-8 native locale so Java decodes environment values correctly.
+app=/app/suwayomi-server
+if ! s6-setuidgid abc env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS \
+    LC_ALL=C.UTF-8 java -cp "$app/Suwayomi-Server.jar" "$app/Configure.java" "$selected" "$app/environment.tsv"; then
+    fail 'Configuration preparation failed; Suwayomi was not started.'
+fi
+
+temp=$(mktemp -- "$runtime_dir/.data-root.XXXXXX") || fail "Cannot stage $selection."
+trap 'rm -f -- "$temp"' EXIT
+if ! { printf '%s\n' "$selected" > "$temp" && chmod 0644 -- "$temp" && mv -fT -- "$temp" "$selection"; }; then
+    fail "Cannot publish $selection."
+fi
+printf 'init-tachidesk-config: Using Suwayomi data directory %s\n' "$selected"

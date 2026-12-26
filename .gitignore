@@ -1,24 +1,8 @@
-# Ignore project-specific local files and dirs
-.gradle
+# Local editor and test files
 .idea
-gradle.properties
 .fleet
-# But we need these
-!.idea/runConfigurations
+__pycache__/
 
-# Ignore Gradle build output directory
-build
-server/out
-AndroidCompat/out
-
-# WebUI is either to be downloaded on-demand or is a dynamic build asset
-server/src/main/resources/WebUI.zip
-
-# bundling stage downlaoded assets
-scripts/OpenJDK*
-scripts/zulu*
-scripts/electron-*
-scripts/rcedit-*
-
-# ignore secrets
+# Local deployment configuration and secrets
 .env
+/secrets/
