@@ -41,7 +41,8 @@ class Configure {
     private static final ConfigParseOptions REQUIRED = ConfigParseOptions.defaults().setAllowMissing(false);
     private static final String EDIT_GUIDANCE = " Review conflicting HOCON assignments and includes, or set the values in server.conf and remove the corresponding environment overrides.";
     private static final Pattern INTEGER = Pattern.compile("[+-]?[0-9]+");
-    private static final Pattern DECIMAL = Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+    // BigDecimal checks the grammar; restrict input length and alphabet here.
+    private static final Pattern DECIMAL_INPUT = Pattern.compile("[0-9eE+.-]{1,128}");
     private static final Pattern LOG_SIZE = Pattern.compile("([0-9]+)(kb|KB|mb|MB|gb|GB)?");
     private static final Pattern TIME = Pattern.compile("(?:[01]?[0-9]|2[0-3]):[0-5][0-9]");
     // Suwayomi uses Kotlin Duration.parse, not the different HOCON duration grammar.
@@ -274,7 +275,7 @@ class Configure {
 
     private static List<Row> readMapping(Path path) throws IOException {
         var rows = new ArrayList<Row>();
-        for (String line : readRegular(path, VALUE_LIMIT).split("\\R")) {
+        for (String line : Files.readAllLines(path)) {
             if (line.isBlank() || line.startsWith("#")) continue;
             String[] fields = line.split("\t", -1);
             if (fields.length != 5) throw mappingError();
@@ -313,6 +314,10 @@ class Configure {
             }
             if (value == null) continue;
             try {
+                // Environment strings cannot contain NUL. A secret file can,
+                // but its byte length was already checked before UTF-8 decoding.
+                require(secretPath == null ? value.getBytes(StandardCharsets.UTF_8).length <= VALUE_LIMIT
+                        : value.indexOf('\0') < 0);
                 ConfigValue parsed = typed(row, value);
                 if (parsed != null) (row.alias() ? legacy : modern).put(row.path(), parsed);
             } catch (RuntimeException | StackOverflowError e) {
@@ -326,7 +331,6 @@ class Configure {
     private static String nonempty(String value) { return value == null || value.isEmpty() ? null : value; }
 
     private static ConfigValue typed(Row row, String raw) {
-        require(raw.getBytes(StandardCharsets.UTF_8).length <= VALUE_LIMIT && raw.indexOf('\0') < 0);
         String rule = row.rule();
         return switch (row.type()) {
             case "string", "legacy-string" -> {
@@ -359,7 +363,7 @@ class Configure {
                 yield ConfigValueFactory.fromAnyRef(number);
             }
             case "decimal" -> {
-                require(raw.length() <= 128 && DECIMAL.matcher(raw).matches());
+                require(DECIMAL_INPUT.matcher(raw).matches());
                 var exact = new BigDecimal(raw);
                 double number = exact.doubleValue();
                 require(Double.isFinite(number) && (number != 0 || exact.signum() == 0));
@@ -484,7 +488,7 @@ class Configure {
 
     private static String readRegular(Path path, int limit) throws IOException {
         path = path.toRealPath();
-        if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) > limit) throw new IOException();
+        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw new IOException();
         try (InputStream input = Files.newInputStream(path, NOFOLLOW_LINKS)) {
             return readUtf8(input, limit);
         }

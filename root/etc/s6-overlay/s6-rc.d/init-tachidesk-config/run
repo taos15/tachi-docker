@@ -8,7 +8,8 @@ default_root=$volume/.local/share/Tachidesk
 runtime_dir=/run/tachidesk
 selection=$runtime_dir/data-root
 remembered_file=$volume/.tachidesk-data-root
-core_files=(server.conf database.mv.db database.h2.db database.trace.db database.lock.db)
+database_files=(database.mv.db database.h2.db)
+core_files=(server.conf "${database_files[@]}" database.trace.db database.lock.db)
 app_dirs=(android-compat extensions settings webUI)
 library_dirs=(downloads local backups manga-local)
 state_dirs=("${app_dirs[@]}" "${library_dirs[@]}" cache logs bin manga-thumbnails anime-thumbnails)
@@ -34,8 +35,8 @@ for var in JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS; do
     fi
 done
 
-inside_volume() {
-    [[ $1 == "$volume" || $1 == "$volume/"* ]]
+volume_path() {
+    [[ ( $1 == "$volume" || $1 == "$volume/"* ) && $1 != *[$'\r\n']* ]]
 }
 
 exists() {
@@ -46,7 +47,7 @@ resolve_root() {
     local path
     # Keep trailing newlines so that the path check can reject them.
     IFS= read -r -d '' path < <(realpath -mz -- "$1") || fail "Cannot resolve data directory: $1."
-    if ! inside_volume "$path" || [[ $path == *[$'\r\n']* ]]; then
+    if ! volume_path "$path"; then
         fail "Data directory $1 does not safely resolve under /config. Back up and move or mount the old data at a supported path under /config before starting."
     fi
     printf '%s\n' "$path"
@@ -57,9 +58,10 @@ default_root=$(resolve_root "$default_root") || exit 1
 [[ $default_root != "$volume" ]] || fail 'The normal Tachidesk data directory aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
 xdg_root=
 if [[ -n ${XDG_DATA_HOME:-} ]]; then
-    if ! inside_volume "$XDG_DATA_HOME" || [[ /$XDG_DATA_HOME/ == */../* || $XDG_DATA_HOME == *[$'\r\n']* ]]; then
+    if ! volume_path "$XDG_DATA_HOME" || [[ $XDG_DATA_HOME/ == */../* ]]; then
         fail 'XDG_DATA_HOME must be an absolute path at or below /config without parent traversal. Back up and move or mount the old XDG_DATA_HOME/Tachidesk data under /config, then update or unset XDG_DATA_HOME.'
     fi
+    # Check the home and its Tachidesk child separately; either can escape via a symlink.
     xdg_home=$(resolve_root "$XDG_DATA_HOME") || exit 1
     xdg_root=$(resolve_root "$xdg_home/Tachidesk") || exit 1
     [[ $xdg_root != "$volume" ]] || fail 'XDG_DATA_HOME/Tachidesk aliases /config itself. Remove that alias and keep only the intended data layout before starting.'
@@ -71,16 +73,14 @@ remembered_error() {
 
 remembered=
 if exists "$remembered_file"; then
-    if [[ -L $remembered_file || ! -f $remembered_file ]] ||
-        ! marker_size=$(stat -c %s -- "$remembered_file") || (( marker_size > 4096 )); then
-        remembered_error "$remembered_file is not a valid selection file."
-    fi
     # A successful NUL-delimited read means the marker contains a NUL.
-    if IFS= read -r -d '' remembered < "$remembered_file" || [[ $remembered != *$'\n' ]]; then
+    if [[ -L $remembered_file || ! -f $remembered_file ]] ||
+        ! marker_size=$(stat -c %s -- "$remembered_file") || (( marker_size > 4096 )) ||
+        IFS= read -r -d '' remembered < "$remembered_file" || [[ $remembered != *$'\n' ]]; then
         remembered_error "$remembered_file is not a valid selection file."
     fi
     remembered=${remembered%$'\n'}
-    if [[ $remembered != "$volume/"* || $remembered == "$default_root" || $remembered == *[$'\r\n']* || ! -d $remembered ]]; then
+    if ! volume_path "$remembered" || [[ $remembered == "$volume" || $remembered == "$default_root" || ! -d $remembered ]]; then
         remembered_error 'The recorded custom data directory is invalid or no longer exists.'
     fi
     [[ $(resolve_root "$remembered") == "$remembered" ]] || remembered_error 'The recorded custom data directory no longer resolves to its original path.'
@@ -88,7 +88,10 @@ if exists "$remembered_file"; then
         remembered_error 'XDG_DATA_HOME would change the recorded custom data directory.'
     fi
 fi
-preferred=${remembered:-${xdg_root:-$default_root}}
+custom_root=${remembered:-$xdg_root}
+if [[ $custom_root == "$default_root" ]]; then
+    custom_root=
+fi
 
 nonempty_dir() {
     local entry
@@ -98,14 +101,21 @@ nonempty_dir() {
 
 populated() {
     local root=$1 name path has_config=false
-    local dirs=("${app_dirs[@]}")
-    if exists "$root/database.mv.db" || exists "$root/database.h2.db"; then
-        return 0
+    [[ -d $root ]] || return 1
+    # Any entry at an explicit or remembered custom root is data, even a dangling symlink.
+    if [[ $root != "$volume" && $root != "$default_root" ]]; then
+        nonempty_dir "$root"
+        return
     fi
+
+    local dirs=("${app_dirs[@]}")
+    for name in "${database_files[@]}"; do
+        exists "$root/$name" && return 0
+    done
 
     # A flat server.conf may be a sample. A library mount alone is not evidence either.
     exists "$root/server.conf" && has_config=true
-    if [[ $root != "$volume" ]]; then
+    if [[ $root == "$default_root" ]]; then
         [[ $has_config == true ]] && return 0
         dirs+=("${library_dirs[@]}")
     fi
@@ -117,13 +127,12 @@ populated() {
         fi
     done
 
-    # Other files count only at a deliberately selected custom root.
-    [[ $root != "$volume" && $root != "$default_root" && -d $root ]] && nonempty_dir "$root"
+    return 1
 }
 
 candidates=("$volume" "$default_root")
-if [[ $preferred != "$default_root" ]]; then
-    candidates+=("$preferred")
+if [[ -n $custom_root ]]; then
+    candidates+=("$custom_root")
 fi
 selected=
 for root in "${candidates[@]}"; do
@@ -152,7 +161,7 @@ fi
 if [[ -n $xdg_root && -n $selected && $selected != "$xdg_root" ]]; then
     printf 'init-tachidesk-config: XDG_DATA_HOME points to %s, which has no recognized data; reusing %s without moving anything. Migrate your data explicitly to change locations.\n' "$xdg_root" "$selected" >&2
 fi
-selected=${selected:-$preferred}
+selected=${selected:-${custom_root:-$default_root}}
 
 permission_error() {
     fail "abc ($(id -u abc):$(id -g abc)) cannot $1 $2. Check PUID/PGID and fix permissions for this path and any inaccessible ancestors on the host. No recursive ownership changes were made."
@@ -190,7 +199,7 @@ done
 exec 9<"$selected"
 flock -n 9 || fail 'Cannot lock the Suwayomi data directory. Stop the other container using it and check that the volume supports flock.'
 
-if [[ -z $remembered && -n $xdg_root && $xdg_root != "$default_root" && $selected == "$xdg_root" ]]; then
+if [[ -z $remembered && $selected == "$custom_root" ]]; then
     # Publish without overwriting a pre-existing marker (including a symlink).
     s6-setuidgid abc bash -eu -c '
         umask 022

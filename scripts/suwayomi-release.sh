@@ -7,11 +7,6 @@ fail() {
     exit 1
 }
 
-valid_tag() {
-    case "$1" in ''|[.-]*|*[!A-Za-z0-9_.-]*) return 1 ;; esac
-    [ "${#1}" -le 128 ]
-}
-
 get() {
     curl --disable --fail --silent --show-error --location \
         --proto '=https' --proto-redir '=https' --retry 3 --retry-max-time 90 \
@@ -19,15 +14,33 @@ get() {
 }
 
 case "${1:-}:$#" in
-    resolve:1|resolve:2|resolve-ci:1|resolve-ci:2|download:3) ;;
-    *) fail 'usage: suwayomi-release.sh {resolve|resolve-ci} [TAG] | download TAG DESTINATION' ;;
+    resolve-ci:1|resolve-ci:2|download:3) ;;
+    *) fail 'usage: suwayomi-release.sh resolve-ci [TAG] | download TAG DESTINATION' ;;
+esac
+
+token=${GH_TOKEN:-}
+unset GH_TOKEN
+case "$token" in
+    *"$(printf '\r')"*|*'
+'*) fail 'invalid metadata token' ;;
 esac
 
 repo=Suwayomi/Suwayomi-Server-preview
 request=${2:-latest}
-valid_tag "$request" || fail 'invalid release tag'
+tag_pattern='\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z'
+jq -en --arg tag "$request" --arg pattern "$tag_pattern" '$tag | test($pattern)' >/dev/null \
+    || fail 'invalid release tag'
 endpoint=latest
 [ "$request" = latest ] || endpoint=tags/$request
+
+expected=
+if [ "$1" = download ]; then
+    expected=${SUWAYOMI_SHA256:-}
+    if [ -n "$expected" ]; then
+        case "$expected" in *[!0-9a-f]*) fail 'invalid expected SHA-256' ;; esac
+        [ "${#expected}" -eq 64 ] || fail 'invalid expected SHA-256'
+    fi
+fi
 
 work=$(mktemp -d)
 pending=
@@ -36,53 +49,52 @@ trap 'exit 1' HUP INT TERM
 
 get_metadata() {
     # Send the optional token only to the API, not to the artifact host.
-    if [ -n "${GH_TOKEN:-}" ]; then
-        set -- --header "Authorization: Bearer $GH_TOKEN"
+    set -- --header 'Accept: application/vnd.github+json' --header 'Cache-Control: no-cache' \
+        --output "$work/release.json" "https://api.github.com/repos/$repo/releases/$endpoint"
+    if [ -n "$token" ]; then
+        printf 'Authorization: Bearer %s\n' "$token" | get --header @- "$@"
+    else
+        get "$@"
     fi
-    get --header 'Accept: application/vnd.github+json' --header 'Cache-Control: no-cache' \
-        --output "$work/release.json" "https://api.github.com/repos/$repo/releases/$endpoint" "$@"
 }
-get_metadata \
-    || fail "could not fetch metadata for '$request'"
+get_metadata || fail "could not fetch metadata for '$request'"
+unset token
 
-tag=$(jq -er '. | select(.draft == false) | .tag_name | strings' "$work/release.json") \
-    || fail "missing published release tag for '$request'"
-valid_tag "$tag" && [ "$tag" != latest ] || fail 'invalid tag in release metadata'
-[ "$request" = latest ] || [ "$request" = "$tag" ] || fail "metadata does not match '$request'"
-
+# Normalize one release and one exact JAR. Do not follow an asset URL from metadata.
+metadata=$(jq -ers --arg request "$request" --arg expected "$expected" --arg pattern "$tag_pattern" '
+    select(length == 1) | .[0]
+    | (.tag_name | strings | select(test($pattern))) as $tag
+    | select($tag != "latest" and ($request == "latest" or $tag == $request))
+    | [.assets | arrays | .[] | select(.name == "Suwayomi-Server-\($tag).jar")]
+    | select(length == 1) | .[0]
+    | (.digest | if . == null then ""
+      else strings | select(test("\\Asha256:[0-9a-f]{64}\\z")) | ltrimstr("sha256:") end) as $digest
+    | (if $digest == "" and $expected == ""
+       then [.size | numbers | select(. > 0 and . == floor)][0] // "" else "" end) as $size
+    | [$tag, $digest, $size] | join("|")
+' "$work/release.json") || fail "invalid release or JAR metadata for '$request'"
+IFS='|' read -r tag digest size <<EOF
+$metadata
+EOF
 name=Suwayomi-Server-$tag.jar
 url=https://github.com/$repo/releases/download/$tag/$name
-asset=$(jq -ce --arg name "$name" --arg url "$url" '
-    [.assets[] | select(.name == $name)] | select(length == 1) | .[0]
-    | select(.state == "uploaded" and .browser_download_url == $url)
-    | select(.size | type == "number" and . > 0 and . == floor)
-' "$work/release.json") || fail "expected one uploaded JAR named '$name' in '$tag'"
-digest=$(printf '%s' "$asset" | jq -er '
-    .digest | if . == null then "" else strings | select(test("\\Asha256:[0-9a-f]{64}\\z")) | ltrimstr("sha256:") end
-') || fail "invalid SHA-256 for '$name'"
-
-if [ "$1" = resolve ]; then
-    printf '%s\n' "$tag"
-    exit 0
-fi
 
 download() {
+    [ -n "$expected" ] || [ -n "$size" ] || fail "missing or invalid size for '$name'"
     get --output "$1" "$url" || fail "could not download '$name'"
     if [ -n "$expected" ]; then
         checksum=$(sha256sum < "$1")
         [ "${checksum%% *}" = "$expected" ] || fail "SHA-256 mismatch for '$name'"
     else
         echo "Suwayomi release: no upstream SHA-256 for $name; checking size and archive" >&2
-        size=$(printf '%s' "$asset" | jq -r '.size')
         [ "$(wc -c < "$1" | tr -d '[:space:]')" = "$size" ] || fail "size mismatch for '$name'"
-        7z t -tzip "$1" >&2 || fail "invalid JAR archive '$name'"
+        7z t -tzip "$1" >/dev/null || fail "invalid JAR archive '$name'"
     fi
 }
 
 if [ "$1" = resolve-ci ]; then
     # When building an old tag, bind both runners to the same verified bytes.
     if [ -z "$digest" ] && [ "$request" != latest ]; then
-        expected=
         download "$work/server.jar"
         checksum=$(sha256sum < "$work/server.jar")
         digest=${checksum%% *}
@@ -92,12 +104,8 @@ if [ "$1" = resolve-ci ]; then
     exit 0
 fi
 
-expected=${SUWAYOMI_SHA256:-$digest}
-if [ -n "$expected" ]; then
-    case "$expected" in *[!0-9a-f]*) fail 'invalid expected SHA-256' ;; esac
-    [ "${#expected}" -eq 64 ] || fail 'invalid expected SHA-256'
-    [ -z "$digest" ] || [ "$expected" = "$digest" ] || fail "upstream SHA-256 changed for '$name'"
-fi
+expected=${expected:-$digest}
+[ -z "$digest" ] || [ "$expected" = "$digest" ] || fail "upstream SHA-256 changed for '$name'"
 destination=$3
 mkdir -p -- "$(dirname -- "$destination")"
 pending=$(mktemp "${destination}.XXXXXX")

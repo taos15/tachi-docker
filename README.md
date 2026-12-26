@@ -2,35 +2,23 @@
 
 [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) is a manga reader server that runs Tachiyomi-compatible extensions. This image packages [preview releases](https://github.com/Suwayomi/Suwayomi-Server-preview/releases) on the [LinuxServer.io Ubuntu base image](https://github.com/linuxserver/docker-baseimage-ubuntu). It is a community project, not an official LinuxServer.io or Suwayomi image.
 
-## Supported Architectures and Tags
-
-Images are built for `linux/amd64` and `linux/arm64`. WebView on native ARM64 has not been independently verified. `ghcr.io/taos15/tachi-docker` publishes multiarchitecture images as `latest` and exact upstream tags such as `v2.4.2539`.
+## Quick start
 
 > [!IMPORTANT]
-> Earlier published builds of this image may ignore the environment overrides described here, including authentication and `KCEF_ENABLED`. Use the examples with an image built from this repository. Once an image with these changes is released, you can substitute its GHCR tag for `tachi-docker:local`.
+> Build the image below before using these examples. Older GHCR images may ignore environment overrides, including authentication and `KCEF_ENABLED`.
 
-## Application Setup
-
-The web UI listens on port `4567`; the examples publish it only at <http://127.0.0.1:4567>.
-
-> [!WARNING]
-> Suwayomi enables WebView (KCEF) and requires no login by default. When enabled, it downloads Chromium at startup, without checksum verification, and runs it **without a sandbox** as `PUID`/`PGID`; a compromised page can reach `/config`, including stored passwords. The examples set `KCEF_ENABLED=false`. Loopback publishing does not stop web pages in the host's browser from sending requests, and Basic authentication adds no WebSocket `Origin` check.
-
-Before LAN or public access, enable authentication, restrict access with a firewall or VPN, use TLS, and limit a reverse proxy's WebView route to your trusted origin. Docker Engine older than 28.0.0 [can expose loopback-published ports to the local network](https://docs.docker.com/engine/network/port-publishing/). Do not run as UID/GID `0` or add `--privileged` or unconfined security profiles. To use WebView, set `KCEF_ENABLED=true` and allow HTTPS to `api.github.com`, `cache-redirector.jetbrains.com` and their redirect hosts.
-
-## Usage
-
-Build an exact release from the repository root:
+From the repository root:
 
 ```bash
 docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:local .
 ```
 
-Building needs BuildKit. Without `SUWAYOMI_RELEASE`, it selects the latest preview; add `--no-cache` so a cached download is not reused. The download is checked against GitHub's SHA-256 when available; older assets without one are checked by size and archive integrity.
+For an existing installation, read [Updating](#updating) first. Set `PUID` and `PGID` to your `id -u` and `id -g` (not `0`), then choose Compose or Docker CLI. Open <http://127.0.0.1:4567> after startup.
 
-For an existing installation, read [Updating](#updating) first. Set `PUID` and `PGID` to your `id -u` and `id -g`, then use **one** of the following.
+> [!WARNING]
+> Suwayomi requires no login by default. These examples bind to loopback and disable WebView, which otherwise runs Chromium without a sandbox. Before exposing the server, [enable login](#secrets) and follow the [network and WebView precautions](#network-and-webview).
 
-### docker-compose
+### Docker Compose
 
 Save as `compose.yaml` and run `docker compose up -d`. The default database is H2.
 
@@ -54,7 +42,7 @@ volumes:
     name: tachidesk-config
 ```
 
-### docker cli
+### Docker CLI
 
 ```bash
 docker run -d \
@@ -69,7 +57,7 @@ docker run -d \
   tachi-docker:local
 ```
 
-## Parameters
+## Configuration
 
 | Parameter | Function |
 | --- | --- |
@@ -128,10 +116,11 @@ secrets:
 
 LinuxServer's `FILE__` prefix also reads variables from files, for example `FILE__AUTH_USERNAME=/run/secrets/auth_username` (mount that file too). A missing `FILE__` source does not stop startup, so prefer `_FILE` for passwords.
 
-## PostgreSQL and Solvers
+### Network and WebView
 
-- **PostgreSQL:** set `DATABASE_TYPE=POSTGRESQL`, `DATABASE_URL=postgresql://postgresql:5432/suwayomi`, `DATABASE_USERNAME` and `DATABASE_PASSWORD_FILE`, adjusting the host and database. H2 data is **not** migrated.
-- **FlareSolverr or Byparr:** run it on a private Docker network without a published port, then set `FLARESOLVERR_ENABLED=true` and `FLARESOLVERR_URL=http://solver:8191`. WebView is not required.
+Before LAN or public access, enable authentication, restrict access with a firewall or VPN, and use TLS. Docker Engine older than 28.0.0 [can expose loopback-published ports to the local network](https://docs.docker.com/engine/network/port-publishing/). Even with loopback publishing, pages in a browser on the Docker host can send requests to Suwayomi. Basic authentication does not check WebSocket `Origin`. If using a reverse proxy, restrict the WebView route to trusted origins and block direct access that would bypass it.
+
+Suwayomi enables WebView (KCEF) by default unless you set `KCEF_ENABLED=false`. With it enabled, Suwayomi downloads Chromium at startup without verifying a checksum and runs it **without a sandbox** as `PUID`/`PGID`. A compromised browser process can access `/config`, including stored passwords. Do not use `--privileged` or unconfined security profiles. WebView needs HTTPS access to `api.github.com`, `cache-redirector.jetbrains.com` and their redirect hosts. Native ARM64 WebView has not yet been independently verified.
 
 ## Data Location
 
@@ -145,11 +134,16 @@ Server upgrades can migrate the database. H2 migrations may need outbound HTTPS 
 
 1. Run `docker inspect tachidesk` and note the actual `/config` mount, other mounts, environment and options. The output can include passwords.
 2. Run `docker stop tachidesk`. Back up the whole `/config` volume or directory and any data mounted elsewhere, preserving ownership. Dump PostgreSQL separately, with the database still running. Keep backups private and untouched.
-3. Keep the old image, then update the checkout and build as under [Usage](#usage):
+3. Keep the old image, then update the checkout and build as in [Quick start](#quick-start):
    `docker tag "$(docker inspect -f '{{.Image}}' tachidesk)" tachi-docker:previous`
 4. Recreate with the same storage and options: `docker compose up -d --force-recreate`, or `docker rm tachidesk` (without `-v`) followed by `docker run`.
 
 Variables an earlier build ignored can now apply and persist, so review them. Earlier published builds also changed `/config` ownership recursively; this image does not. Keep any `XDG_DATA_HOME`, moving data kept outside `/config` under it first. To roll back, stop the new container, restore the backup into a new, empty volume and run that with `tachi-docker:previous` and the original options. For PostgreSQL, also restore the dump into a new database and point `DATABASE_URL` to it.
+
+## PostgreSQL and Solvers
+
+- **PostgreSQL:** set `DATABASE_TYPE=POSTGRESQL`, `DATABASE_URL=postgresql://postgresql:5432/suwayomi`, `DATABASE_USERNAME` and `DATABASE_PASSWORD_FILE`, adjusting the host and database. H2 data is **not** migrated.
+- **FlareSolverr or Byparr:** run it on a private Docker network without a published port, then set `FLARESOLVERR_ENABLED=true` and `FLARESOLVERR_URL=http://solver:8191`. WebView is not required.
 
 ## Support
 
@@ -159,7 +153,11 @@ If Xvfb reports that display `99` is already active after a forced stop, recreat
 
 Report image problems in [this repository](https://github.com/taos15/tachi-docker/issues). For the server and web UI, see the [Suwayomi troubleshooting wiki](https://github.com/Suwayomi/Suwayomi-Server/wiki/Troubleshooting).
 
-## Publication
+## Building and publishing
+
+Builds need BuildKit. Without `SUWAYOMI_RELEASE`, a build selects the latest preview; add `--no-cache` to fetch it again instead of reusing a cached download. The build verifies GitHub's SHA-256 when available, or checks the size and archive integrity for older assets without a digest.
+
+The image targets `linux/amd64` and `linux/arm64`. The publication workflow uses `ghcr.io/taos15/tachi-docker` with `latest` and exact upstream tags such as `v2.4.2539`.
 
 Leave the GitHub repository variable `KCEF_NATIVE_VALIDATED` unset until a maintainer has verified WebView rendering, shutdown with a browser open, restart, and offline reuse on **native AMD64 and ARM64**. Build and HTTP smoke tests do not replace that first-release check. After setting the variable to `true`, trusted build runs can publish to GHCR. Historical builds do not replace `latest`.
 

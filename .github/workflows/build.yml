@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - README.md
+      - '.github/ISSUE_TEMPLATE/**'
   repository_dispatch:
     types: [Upstream-release]
   workflow_dispatch:
