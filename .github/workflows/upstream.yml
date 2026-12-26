@@ -8,7 +8,6 @@ permissions: {}
 
 jobs:
   check:
-    if: vars.KCEF_NATIVE_VALIDATED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
