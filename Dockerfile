@@ -23,3 +23,4 @@ COPY root/ /
 
 EXPOSE 4567
 VOLUME /config
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s CMD ["/bin/sh", "/usr/local/bin/tachidesk-healthcheck"]

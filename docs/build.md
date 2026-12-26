@@ -1,51 +1,122 @@
 # Build and maintain tachi-docker
 
-Run these commands from the repository root. The image builds on LinuxServer.io Alpine and uses its `/init`, `abc` user, and s6-overlay services. The packaged server listens on port `4567` by default, and the deployment mount remains `/config`.
+Run these commands from the repository root. For runtime behavior, see [Storage, networking and lifecycle](storage-and-lifecycle.md).
 
-## Select a Suwayomi preview release
+## Choose a Suwayomi release
+
+Builds need Docker with BuildKit. `SUWAYOMI_RELEASE` selects a release from [Suwayomi-Server-preview](https://github.com/Suwayomi/Suwayomi-Server-preview/releases), not the stable server repository. Use an exact tag; `latest`, empty or unset selects the release GitHub marks latest there.
 
 ```sh
-# Resolve the current preview with no stale download layer.
+# Latest preview, without cached layers
 docker build --no-cache -t tachi-docker:local .
 
-# Pin a specific upstream preview release (example).
+# Exact release
 docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:local .
 
-# Resolve before building so caching follows the concrete tag (requires curl and jq).
+# Resolve first so caching follows the actual tag (needs curl and jq)
 release=$(sh scripts/suwayomi-release.sh resolve) &&
   docker build --build-arg SUWAYOMI_RELEASE="$release" -t tachi-docker:local .
 ```
 
-Omitting `SUWAYOMI_RELEASE`, leaving it empty, or setting it to `latest` selects the GitHub `latest` release from [Suwayomi-Server-preview](https://github.com/Suwayomi/Suwayomi-Server-preview/releases), not from the stable server repository. The preview project publishes these releases without GitHub's prerelease flag. Docker can cache the download step when the argument stays `latest`; use one of the refresh commands above to query upstream again. An explicit release selects the exact upstream asset, not whichever release is current at build time. The Alpine packages are installed from the pinned base's Alpine branch, not a frozen package snapshot.
+With `latest`, Docker can reuse a cached download after upstream publishes a new release. `devCompose.yml` also reads `SUWAYOMI_RELEASE` from your environment. Alpine packages are not pinned to a snapshot.
 
-The build requires exactly one uploaded `Suwayomi-Server-<tag>.jar` at the expected URL. It checks the reported size, GitHub's SHA-256 digest when present, ZIP integrity, and the executable manifest. The verified `v2.4.2539` preview has a GitHub digest but no separate upstream checksum or signature asset. A missing API digest is reported; it does not bypass size and archive validation. `7zip` is only in the artifact stage: Info-ZIP rejected the authentic ZIP64 release, even though its SHA-256 matched. The image contains the JAR at `/app/suwayomi-server/Suwayomi-Server.jar`; it no longer stages it in `/build` or moves it at startup. Existing `/config` mounts do not need to change for this build update. Take a backup before changing Suwayomi versions, since the server itself may migrate its database.
+The build requires exactly one uploaded `Suwayomi-Server-<tag>.jar` at the expected URL. It checks size, GitHub's SHA-256 digest when supplied, ZIP integrity and the `Main-Class` entry. A missing digest is reported, and no signature is verified. Keep `7zip` as the archive checker: Info-ZIP can reject the ZIP64 JAR.
 
-`docker compose -f devCompose.yml build` uses the same Dockerfile. Set `SUWAYOMI_RELEASE` in the invoking environment (or use `build --no-cache` for a fresh automatic selection). The obsolete source-building `devDockerfile` is no longer a separate build path.
+> [!CAUTION]
+> A different Suwayomi release may migrate its database. Back up `/config` before running one against existing data.
 
-On GitHub Actions, `main` and an unspecified or `latest` manual input resolve automatically. An upstream dispatch uses its release payload; a push of a `v*` Git tag requests that exact upstream tag. CI passes that concrete tag to both target builds, so a new tag invalidates the JAR download layer. Rebuilds of the same tag may reuse its cached JAR.
+## Build for both platforms
 
-The workflow-level `tachi-image-publication` lock covers build, promotion, and GitHub release creation. Queue order is not version order. The build pushes the exact version tag first; immediately before promoting its index digest to `:latest`, the workflow re-reads upstream and skips promotion if the tag is no longer current. The release job also rechecks before marking a GitHub release as latest, including on a release-only retry. A release that appears after the final check is handled by a subsequent run; the check and registry write are not atomic with upstream. These safeguards apply to runs using this workflow revision, not reruns pinned to an older workflow definition or writes outside this workflow. To repair a stale `:latest`, rerun the current release using the updated workflow; the checker skips an upstream tag that already has a local GitHub release.
+Multi-platform output needs a suitable builder, plus [emulation or a native node](https://docs.docker.com/build/building/multi-platform/) for a foreign architecture.
 
-## Update the LinuxServer base pin
+```sh
+docker buildx create --name tachi-multiarch --driver docker-container --bootstrap
 
-1. Find the latest stable numbered [LinuxServer Alpine](https://github.com/linuxserver/docker-baseimage-alpine) release and inspect its published index:
+docker buildx build --builder tachi-multiarch \
+  --platform linux/amd64,linux/arm64 \
+  --build-arg SUWAYOMI_RELEASE=v2.4.2539 \
+  --output type=oci,dest=/tmp/tachi-docker.oci.tar .
+```
+
+This publishes nothing. A successful build does not show that either image runs correctly.
+
+## Update the base image
+
+`LSIO_BASE`, at the top of `Dockerfile`, pins the LinuxServer Alpine version and index digest.
+
+1. Find the latest stable numbered [LinuxServer Alpine release](https://github.com/linuxserver/docker-baseimage-alpine/releases) and inspect it, replacing `3.25`:
 
    ```sh
    docker buildx imagetools inspect ghcr.io/linuxserver/baseimage-alpine:3.25
    ```
 
-2. Confirm it contains `linux/amd64` and `linux/arm64`. Use the **top-level index digest**, not either architecture's child digest or an attestation. Update the version and digest together in `LSIO_BASE` at the top of `Dockerfile`. The current pin is `3.25@sha256:3f24289803ab07ed1a6326031e1580dd8ee3770b0f4731d3b75e3549805202fa` (Alpine 3.25.1 on the tested image).
-3. Read the intervening Alpine release notes ([3.22](https://wiki.alpinelinux.org/wiki/Release_Notes_for_Alpine_3.22.0), [3.23](https://wiki.alpinelinux.org/wiki/Release_Notes_for_Alpine_3.23.0), [3.24](https://wiki.alpinelinux.org/wiki/Release_Notes_for_Alpine_3.24.0), [3.25](https://wiki.alpinelinux.org/wiki/Release_Notes_for_Alpine_3.25.0)) and LinuxServer base changes. The 3.21→3.25 jump includes apk-tools v3, `/usr` merge changes, and s6-overlay 3.2.1.0→3.2.3.2. Neither `/init` nor the application service graph was replaced. Check Java availability in Alpine's community repository on both architectures. Upstream Docker uses Java 25; this image uses the full Alpine `openjdk25-jre` because `openjdk25-jre-headless` omitted native JPEG support in testing.
-4. Build both platforms without publishing and inspect the export. Smoke-test Java, image encoding/decoding, HTTP, `abc` identity, `PUID`/`PGID`, `UMASK`, `TZ`, startup and stop on a disposable config mount. Compare against the previous image using the same server release.
+2. Confirm `linux/amd64` and `linux/arm64` are listed. Update the version and the **top-level index digest** together, not a platform or attestation digest.
+3. Read the [Alpine release notes](https://alpinelinux.org/releases/) and LinuxServer changes for every version you skip. Check Java availability on both platforms, s6 services, and the health check's tools (`curl`, BusyBox `netstat`, `s6-svstat`).
+4. Build both platforms, run the [lifecycle test](#lifecycle-test), and check image decoding and encoding. Keep `openjdk25-jre` or an equivalent with native JPEG support; the headless package lacks it.
 
-   ```sh
-   docker buildx build --builder "$MULTIARCH_BUILDER" --platform linux/amd64,linux/arm64 \
-     --build-arg SUWAYOMI_RELEASE=v2.4.2539 --output type=oci,dest=tachi-local.oci .
-   ```
+## Tests
 
-## Checkpoint 1 evidence and limitations
+```sh
+sh tests/test-suwayomi-release.sh  # needs python3, jq, 7z, sha256sum
+sh tests/test-promote-latest.sh    # needs jq
+```
 
-- AMD64 automatic build and explicit AMD64/ARM64 OCI export passed; the export contains both platforms. Java 25 and PNG/JPEG/GIF round trips passed on both (ARM64 under BuildKit/QEMU). Real Suwayomi/H2 returned HTTP 200 under AMD64 s6 and in an emulated ARM64 Java smoke test. Native ARM64 s6 lifecycle was not tested.
-- AMD64 verified `abc`, custom ownership, umask, time zone and H2. The new image reopened `/config/.local/share/Tachidesk` from a disposable old-image volume with the same server release; no container-level data migration was added or run. Both before and after the upgrade, s6 readiness checked the wrong port and early stop could reach the Docker timeout (exit 137). Storage normalization, headless settings and lifecycle work belong to Checkpoint 2. The server's CEF downloads are separate from the packaged JAR; KCEF functionality has not been established.
-- `sh tests/test-suwayomi-release.sh` runs offline with Python 3, `jq`, `7z`, and `sha256sum`. It checks automatic and explicit selection and rejects bad metadata, failed transfers, and invalid JARs. A real nonexistent upstream tag also failed at lookup. Workflows were checked locally, not run against GHCR or GitHub Releases.
-- `sh tests/test-promote-latest.sh` runs offline with `jq` and substitutes upstream and registry commands to cover out-of-order and retried promotion, historical releases, upstream changes mid-build, failed lookups and registry errors.
+These offline tests cover release selection, download validation and `latest` promotion. CI runs both before building; a failure blocks publication.
+
+### Lifecycle test
+
+CI does not run this test. Run it before merging changes to startup, storage, permissions, networking or shutdown. It needs Linux and Docker, and compares your working tree with a baseline from a Git ref before your change. Build both with the same Suwayomi release:
+
+```sh
+BASELINE_REF=REPLACE_WITH_PRE_CHANGE_REF
+
+git archive "$BASELINE_REF" |
+  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:baseline - &&
+  docker build --build-arg SUWAYOMI_RELEASE=v2.4.2539 -t tachi-docker:candidate . &&
+  sh tests/test-container-lifecycle.sh tachi-docker:candidate tachi-docker:baseline
+```
+
+Using disposable, network-isolated `linux/amd64` containers, it checks that existing H2 data survives, network overrides do not rewrite `server.conf`, health and process identity are correct, and the new image stops without being force-killed.
+
+It does not cover ARM64 runtime behavior, published ports or alternative data locations (`XDG_DATA_HOME`, flat layouts, conflicts and symlinks).
+
+## Publication
+
+> [!WARNING]
+> These triggers can publish images to GHCR. Use a local build to test without publishing.
+
+| Trigger | Suwayomi release |
+|---|---|
+| Push to `main` (skipped if only Markdown or `.github/` changed) | Upstream latest |
+| Push of a `v*` tag | Upstream release with the same tag |
+| `Upstream-release` dispatch | Release in the event payload |
+| Manual run | `suwayomi_release` input, default `latest` |
+
+`Upstream Release Checker` runs at 00:00 and 12:00 UTC, or manually, and dispatches a build if the latest upstream release has no GitHub release here.
+
+A publication run:
+
+1. Runs both offline tests.
+2. Pushes a two-platform `ghcr.io/taos15/tachi-docker:<release>` image.
+3. Promotes that build's digest to `:latest` only if the release is still upstream latest.
+4. Creates a GitHub release if the tag has none. It is marked latest only if step 3 promoted the image **and** upstream still reports that release as latest. Existing releases are not updated.
+
+When changing workflows or scripts, preserve these guards: the `tachi-image-publication` lock, the upstream rechecks, promotion by digest and failure on lookup errors.
+
+The guards have limits:
+
+- Rebuilding a release overwrites its version tag and can reuse the cached JAR and Alpine packages. Pin an image digest for a fixed image.
+- Queue order is not version order.
+- Upstream can change between the final check and the registry write. A later run handles the new release.
+- Reruns of older workflow definitions and writes from elsewhere bypass the current guards.
+
+To repair a stale `:latest`, manually run the current upstream release using the current workflow. The release checker will not dispatch one that already has a GitHub release.
+
+## Troubleshooting
+
+| Symptom | Action |
+|---|---|
+| `could not fetch metadata` | Check the tag, GitHub access and API rate limit |
+| `expected one uploaded JAR` | Check the upstream release assets |
+| Size, SHA-256 or archive error | Retry; if it persists, check the upstream asset. Do not bypass validation |
+| `exec format error` | Use a native node or set up emulation |

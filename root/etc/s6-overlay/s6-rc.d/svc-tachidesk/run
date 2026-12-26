@@ -1,7 +1,35 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-exec \
-    s6-notifyoncheck -d -n 300 -w 1000 -c "nc -z localhost 8085" \
-    s6-setuidgid abc java -Dsuwayomi.suwayomi-server.config.server.rootDir="/config" -jar /app/suwayomi-server/Suwayomi-Server.jar \
-    -nobrowser -data=/config
+set -eu
+
+if ! IFS= read -r data_root < /run/tachidesk/data-root || [[ -z $data_root ]]; then
+    echo 'Suwayomi: persistent data initialization did not complete; see init-tachidesk-config logs.' >&2
+    exit 1
+fi
+prefix=suwayomi.tachidesk.config.server
+options=(
+    "-D$prefix.rootDir=$data_root"
+    "-D$prefix.systemTrayEnabled=false"
+    "-D$prefix.initialOpenInBrowserEnabled=false"
+)
+
+# Apply network overrides only when set. Suwayomi itself reads persisted HOCON;
+# don't rewrite it or attempt to parse it a second time for readiness.
+if [[ -n ${BIND_IP:-} ]]; then
+    if [[ ! $BIND_IP =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] ||
+        (( BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 255 || BASH_REMATCH[4] > 255 )); then
+        echo 'Suwayomi: BIND_IP must be an IPv4 address (including 0.0.0.0 for all interfaces).' >&2
+        exit 1
+    fi
+    options+=("-D$prefix.ip=\"$BIND_IP\"")
+fi
+if [[ -n ${BIND_PORT:-} ]]; then
+    if [[ ! $BIND_PORT =~ ^[0-9]{1,5}$ ]] || (( 10#$BIND_PORT < 1 || 10#$BIND_PORT > 65535 )); then
+        echo 'Suwayomi: BIND_PORT must be an integer from 1 to 65535.' >&2
+        exit 1
+    fi
+    options+=("-D$prefix.port=$((10#$BIND_PORT))")
+fi
+
+exec s6-setuidgid abc java "${options[@]}" -jar /app/suwayomi-server/Suwayomi-Server.jar
