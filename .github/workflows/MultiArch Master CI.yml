@@ -36,7 +36,7 @@ jobs:
       packages: write
     outputs:
       suwayomi_release: ${{ steps.resolve.outputs.suwayomi_release }}
-      publish_latest: ${{ steps.resolve.outputs.publish_latest }}
+      promoted_latest: ${{ steps.promote.outputs.promoted_latest }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -44,6 +44,8 @@ jobs:
           persist-credentials: false
       - name: Test Suwayomi release resolver
         run: sh tests/test-suwayomi-release.sh
+      - name: Test latest image promotion
+        run: sh tests/test-promote-latest.sh
       - name: Resolve Suwayomi release
         id: resolve
         shell: bash
@@ -63,23 +65,13 @@ jobs:
               ;;
           esac
           release=$(sh scripts/suwayomi-release.sh resolve "$request")
-          latest=$release
-          if [[ -n "$request" && "$request" != latest ]]; then
-            latest=$(sh scripts/suwayomi-release.sh resolve)
-          fi
-          publish_latest=false
-          if [[ "$release" == "$latest" ]]; then
-            publish_latest=true
-          fi
-          printf 'suwayomi_release=%s\npublish_latest=%s\n' "$release" "$publish_latest" >> "$GITHUB_OUTPUT"
+          printf 'suwayomi_release=%s\n' "$release" >> "$GITHUB_OUTPUT"
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=${{ steps.resolve.outputs.suwayomi_release }}
-            type=raw,value=latest,enable=${{ steps.resolve.outputs.publish_latest == 'true' }}
+          tags: type=raw,value=${{ steps.resolve.outputs.suwayomi_release }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Set up Docker Buildx
@@ -91,6 +83,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push multi-architecture image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -107,6 +100,16 @@ jobs:
           SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
         run: |
           docker buildx imagetools inspect "$REGISTRY/${IMAGE_NAME,,}:$SUWAYOMI_RELEASE"
+      - name: Promote image to latest if eligible
+        id: promote
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUWAYOMI_RELEASE: ${{ steps.resolve.outputs.suwayomi_release }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          promoted=$(sh scripts/promote-latest.sh "$SUWAYOMI_RELEASE" "$REGISTRY/${IMAGE_NAME,,}" "$IMAGE_DIGEST")
+          printf 'promoted_latest=%s\n' "$promoted" >> "$GITHUB_OUTPUT"
 
   create-release:
     runs-on: ubuntu-latest
@@ -114,23 +117,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        if: needs.build.outputs.promoted_latest == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Create GitHub release if absent
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SUWAYOMI_RELEASE: ${{ needs.build.outputs.suwayomi_release }}
-          PUBLISH_LATEST: ${{ needs.build.outputs.publish_latest }}
-          RELEASE_NOTES: |
-            Release of  upstream ${{ env.IMAGE_NAME }}:${{ needs.build.outputs.suwayomi_release }}
-
-            Docker images available at:
-            - `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build.outputs.suwayomi_release }}`
-            ${{ needs.build.outputs.publish_latest == 'true' && format('- `{0}/{1}:latest`', env.REGISTRY, env.IMAGE_NAME) || '' }}
-
-            Please pull the image using Docker CLI:
-            ```bash
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build.outputs.suwayomi_release }}
-            ```
+          PROMOTED_LATEST: ${{ needs.build.outputs.promoted_latest }}
         run: |
           releases_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases"
           encoded_tag=$(jq -nr --arg tag "$SUWAYOMI_RELEASE" '$tag | @uri')
@@ -152,8 +150,24 @@ jobs:
             *) printf 'Release lookup failed (HTTP %s).\n' "$status" >&2; exit 1 ;;
           esac
 
+          make_latest=false
+          if [[ "$PROMOTED_LATEST" == true ]]; then
+            latest=$(sh scripts/suwayomi-release.sh resolve)
+            if [[ "$SUWAYOMI_RELEASE" == "$latest" ]]; then
+              make_latest=true
+            fi
+          fi
+          image="$REGISTRY/${IMAGE_NAME,,}"
+          notes=$(
+            printf 'Release of upstream %s:%s\n\nDocker images available at:\n' "$IMAGE_NAME" "$SUWAYOMI_RELEASE"
+            printf -- "- \`%s:%s\`\n" "$image" "$SUWAYOMI_RELEASE"
+            if [[ "$make_latest" == true ]]; then
+              printf -- "- \`%s:latest\`\n" "$image"
+            fi
+            printf "\nPlease pull the image using Docker CLI:\n\`\`\`bash\ndocker pull %s:%s\n\`\`\`\n" "$image" "$SUWAYOMI_RELEASE"
+          )
           payload=$(jq -n --arg tag "$SUWAYOMI_RELEASE" --arg sha "$GITHUB_SHA" \
-            --arg notes "$RELEASE_NOTES" --arg make_latest "$PUBLISH_LATEST" \
+            --arg notes "$notes" --arg make_latest "$make_latest" \
             '{tag_name: $tag, target_commitish: $sha, name: ("Release " + $tag),
               body: $notes, draft: false, prerelease: false, make_latest: $make_latest}')
           status=$(api --header 'Content-Type: application/json' --data-binary "$payload" "$releases_url")

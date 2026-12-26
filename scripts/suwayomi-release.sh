@@ -45,7 +45,8 @@ get_metadata() {
     if [ -n "${GH_TOKEN:-}" ]; then
         set -- --header "Authorization: Bearer $GH_TOKEN"
     fi
-    get --header 'Accept: application/vnd.github+json' --output "$work/release.json" "$endpoint" "$@"
+    get --header 'Accept: application/vnd.github+json' --header 'Cache-Control: no-cache' \
+        --output "$work/release.json" "$endpoint" "$@"
 }
 get_metadata \
     || fail "could not fetch metadata for '$request'"
